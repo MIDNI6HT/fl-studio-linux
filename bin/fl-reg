@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""fl-reg: registry helpers for the FL Studio Wine prefix (used by `fl reg`, `fl --regtrace`, `fl install`).
+
+  fl-reg analyze WINE.LOG --prefix P [--fix OUT.reg] [--all] [--writes] [--module NAME]
+        registry lookups that failed in a `fl --regtrace` log, grouped by the DLL/EXE that made them, with
+        hints (key exists in the other 32/64-bit view, in HKCU instead of HKLM, in another Wine prefix) and a
+        .reg template of what was missing (pre-filled where the data was found elsewhere)
+  fl-reg find PATTERN --prefix P [--others]      keys / value names containing PATTERN, in P (and other prefixes)
+  fl-reg export KEY --prefix P [--to NEWKEY | --other-view]   KEY and its subkeys as a .reg file on stdout
+  fl-reg diff OLD_DIR NEW_DIR [--save FILE]       registry changes between two copies of system.reg/user.reg
+  fl-reg check FILE.reg                           flag autostart/persistence keys before importing (exit 3)
+  fl-reg utf16 IN.reg OUT.reg                     re-encode a .reg file as UTF-16LE (what Wine's reg import needs)
+
+Reads Wine's registry files directly (system.reg = HKLM, user.reg = HKCU). While Wine runs they can lag up to
+~30 s behind (wineserver saves periodically and on exit).
+"""
+import argparse, bisect, os, re, sys
+from collections import Counter, OrderedDict, defaultdict
+from pathlib import Path
+
+LONG = {"HKLM": "HKEY_LOCAL_MACHINE", "HKCU": "HKEY_CURRENT_USER", "HKCR": "HKEY_CLASSES_ROOT",
+        "HKU": "HKEY_USERS", "HKCC": "HKEY_CURRENT_CONFIG"}
+SHORT = {v: k for k, v in LONG.items()}
+ROOTS = {0x80000000: "HKCR", 0x80000001: "HKCU", 0x80000002: "HKLM", 0x80000003: "HKU", 0x80000005: "HKCC"}
+# HKCR subkeys that WoW64 redirects (Windows 7+); everything else under Software\Classes is shared
+REDIR_CLASSES = {"clsid", "interface", "directshow", "media type", "mediafoundation"}
+
+
+# ---------------------------------------------------------------- paths
+
+def norm_path(p: str) -> str:
+    """'HKEY_LOCAL_MACHINE\\SOFTWARE\\X\\' -> 'HKLM\\SOFTWARE\\X' (case kept, root shortened)."""
+    parts = [x for x in p.replace("/", "\\").split("\\") if x]
+    if not parts:
+        return ""
+    r = parts[0].upper()
+    parts[0] = SHORT.get(r, r)
+    return "\\".join(parts)
+
+
+def low(p: str) -> str:
+    return norm_path(p).lower()
+
+
+def long_path(p: str) -> str:
+    parts = norm_path(p).split("\\")
+    parts[0] = LONG.get(parts[0], parts[0])
+    return "\\".join(parts)
+
+
+def wow32(p: str) -> str:
+    """Where a 32-bit program's lookup of p really goes (WoW64 registry redirection)."""
+    parts = norm_path(p).split("\\")
+    lw = [x.lower() for x in parts]
+    if lw[0] == "hklm" and len(lw) > 1 and lw[1] == "software":
+        if len(lw) > 2 and lw[2] == "wow6432node":
+            return "\\".join(parts)
+        if len(lw) > 2 and lw[2] == "classes":
+            if len(lw) > 3 and lw[3] in REDIR_CLASSES:
+                return "\\".join(parts[:3] + ["Wow6432Node"] + parts[3:])
+            return "\\".join(parts)
+        return "\\".join(parts[:2] + ["Wow6432Node"] + parts[2:])
+    if lw[0] == "hkcr" and len(lw) > 1 and lw[1] in REDIR_CLASSES:
+        return "\\".join(["HKCR", "Wow6432Node"] + parts[1:])
+    return "\\".join(parts)
+
+
+def other_view(p: str) -> str | None:
+    """The same key in the other (32/64-bit) view, or None if the key isn't redirected."""
+    parts = norm_path(p).split("\\")
+    lw = [x.lower() for x in parts]
+    if "wow6432node" in lw:
+        i = lw.index("wow6432node")
+        return "\\".join(parts[:i] + parts[i + 1:])
+    w = wow32(p)
+    return w if w.lower() != norm_path(p).lower() else None
+
+
+def hive_swap(p: str) -> list[str]:
+    """HKLM\\Software\\X <-> HKCU\\Software\\X (installers for 'just me' vs 'all users' disagree with plugins)."""
+    parts = norm_path(p).split("\\")
+    lw = [x.lower() for x in parts]
+    if len(lw) < 3 or lw[1] != "software" or lw[2] == "classes":
+        return []
+    if lw[0] == "hklm":
+        rest = parts[3:] if lw[2] == "wow6432node" else parts[2:]
+        return ["\\".join(["HKCU", "Software"] + rest)] if rest else []
+    if lw[0] == "hkcu":
+        return ["\\".join(["HKLM", "Software"] + parts[2:]), "\\".join(["HKLM", "Software", "Wow6432Node"] + parts[2:])]
+    return []
+
+
+# ---------------------------------------------------------------- Wine registry files
+
+def unescape(s: str) -> str:
+    """Undo Wine's registry-file string escaping (\\\\, \\", \\n, \\0, \\xHHHH, octal)."""
+    out, i, n = [], 0, len(s)
+    simple = {"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b"}
+    while i < n:
+        c = s[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c); i += 1; continue
+        d = s[i + 1]
+        if d == "x":
+            m = re.match(r"[0-9a-fA-F]{1,4}", s[i + 2:])
+            if m:
+                out.append(chr(int(m.group(), 16))); i += 2 + len(m.group()); continue
+            out.append("x"); i += 2; continue
+        if d in "01234567":
+            m = re.match(r"[0-7]{1,3}", s[i + 1:])
+            out.append(chr(int(m.group(), 8))); i += 1 + len(m.group()); continue
+        out.append(simple.get(d, d)); i += 2
+    return "".join(out)
+
+
+def split_quoted(s: str) -> tuple[str, str]:
+    """'"a\\"b"=rest' -> ('a\\"b' raw, 'rest') for a string starting with a quote."""
+    i = 1
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2; continue
+        if s[i] == '"':
+            return s[1:i], s[i + 1:]
+        i += 1
+    return s[1:], ""
+
+
+class Key:
+    __slots__ = ("path", "values")
+
+    def __init__(self, path):
+        self.path = path
+        self.values: "OrderedDict[str, tuple[str, str]]" = OrderedDict()   # lower name -> (name, raw wine value)
+
+
+class Registry:
+    """One Wine prefix's registry as Wine last saved it."""
+
+    def __init__(self, prefix):
+        self.prefix = Path(prefix)
+        self.keys: dict[str, Key] = {}
+        for fname, root in (("system.reg", "HKLM"), ("user.reg", "HKCU")):
+            f = self.prefix / fname
+            if f.exists():
+                self._load(f, root)
+        self.parents = set()   # keys that exist only because they have subkeys (Wine doesn't store those)
+        for lk in self.keys:
+            parts = lk.split("\\")
+            for i in range(2, len(parts)):
+                self.parents.add("\\".join(parts[:i]))
+
+    def _load(self, f: Path, root: str):
+        key = None
+        pending = None   # (lname, name, raw) of a value continued over lines ending in backslash
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if pending:
+                    lname, name, raw = pending
+                    raw += line.strip()
+                    if raw.endswith("\\"):
+                        pending = (lname, name, raw[:-1]); continue
+                    key.values[lname] = (name, raw); pending = None; continue
+                if line.startswith("["):
+                    m = re.match(r"^\[(.*)\](?: \d+)?$", line)
+                    if not m:
+                        key = None; continue
+                    path = root + "\\" + unescape(m.group(1))
+                    key = self.keys.setdefault(path.lower(), Key(path))
+                    continue
+                if key is None or not line or line[0] in "#;":
+                    continue
+                if line.startswith("@="):
+                    name, rest = "@", line[2:]
+                elif line.startswith('"'):
+                    rawname, rest = split_quoted(line)
+                    if not rest.startswith("="):
+                        continue
+                    name, rest = unescape(rawname), rest[1:]
+                else:
+                    continue
+                if rest.endswith("\\") and not rest.startswith('"'):
+                    pending = (name.lower(), name, rest[:-1]); continue
+                key.values[name.lower()] = (name, rest)
+
+    def physical(self, p: str) -> list[str]:
+        p = norm_path(p)
+        if p.lower().startswith("hkcr\\") or p.lower() == "hkcr":
+            rest = p[4:]
+            return ["HKCU\\Software\\Classes" + rest, "HKLM\\Software\\Classes" + rest]
+        return [p]
+
+    def key(self, p: str) -> Key | None:
+        for q in self.physical(p):
+            k = self.keys.get(q.lower())
+            if k:
+                return k
+        return None
+
+    def has_key(self, p: str) -> bool:
+        return any(q.lower() in self.keys or q.lower() in self.parents for q in self.physical(p))
+
+    def value(self, p: str, name: str):
+        k = self.key(p)
+        return k.values.get(name.lower()) if k else None
+
+    def subtree(self, p: str) -> tuple[str, list[Key]]:
+        """(physical path of p, p and every key under it). Wine doesn't store empty parent keys, so p itself
+        may be missing from the list while its subkeys are there."""
+        for q in self.physical(p):
+            base = q.lower()
+            out = [k for lk, k in self.keys.items() if lk == base or lk.startswith(base + "\\")]
+            if out:
+                return q, sorted(out, key=lambda k: k.path.lower())
+        return norm_path(p), []
+
+
+def other_prefixes(prefix: Path) -> list[Path]:
+    """~/.wine, the FL prefix's siblings and $FL_REG_PREFIXES: where a misdirected installer may have written."""
+    cands = [Path.home() / ".wine"]
+    if prefix.parent.is_dir():
+        cands += sorted(prefix.parent.iterdir())
+    cands += [Path(x) for x in os.environ.get("FL_REG_PREFIXES", "").split(":") if x]
+    seen, out = {prefix.resolve()}, []
+    for c in cands:
+        try:
+            r = c.resolve()
+        except OSError:
+            continue
+        if r not in seen and (c / "system.reg").is_file():
+            seen.add(r); out.append(c)
+    return out[:12]
+
+
+# ---------------------------------------------------------------- .reg output
+
+def reg_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def hexbytes(b: bytes) -> str:
+    return ",".join(f"{x:02x}" for x in b)
+
+
+def wine_to_reg(raw: str) -> str:
+    """A value as written in Wine's system.reg -> the same value in .reg (REGEDIT5) syntax."""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        s, _ = split_quoted(raw)
+        s = unescape(s)
+        if any(ord(c) < 32 for c in s):
+            return "hex(1):" + hexbytes((s + "\0").encode("utf-16-le"))
+        return reg_str(s)
+    m = re.match(r"^str\((\d+)\):(\".*)$", raw)
+    if m:
+        s, _ = split_quoted(m.group(2))
+        return f"hex({int(m.group(1)):x}):" + hexbytes((unescape(s) + "\0").encode("utf-16-le"))
+    return re.sub(r"\s+", "", raw)
+
+
+def reg_key_block(k: Key, as_path: str | None = None, only: list[str] | None = None) -> str:
+    lines = [f"[{long_path(as_path or k.path)}]"]
+    for lname, (name, raw) in k.values.items():
+        if only is not None and lname not in only:
+            continue
+        lines.append(("@" if name == "@" else reg_str(name)) + "=" + wine_to_reg(raw))
+    return "\n".join(lines)
+
+
+HEADER = "Windows Registry Editor Version 5.00\n"
+
+
+# ---------------------------------------------------------------- safety check
+
+BLOCK = [  # autostart / persistence / system behaviour: no plugin needs these
+    r"\\software\\microsoft\\windows\\currentversion\\(run|runonce|runonceex|runservices|runservicesonce)(\\|$)",
+    r"\\software\\microsoft\\windows\\currentversion\\policies\\",
+    r"\\software\\policies\\",
+    r"\\software\\microsoft\\windows nt\\currentversion\\(winlogon|windows|image file execution options|silentprocessexit|appcompatflags)(\\|$)",
+    r"\\software\\microsoft\\windows\\currentversion\\explorer\\(shellexecutehooks|browser helper objects|shellserviceobjectdelayload)",
+    r"\\software\\microsoft\\active setup\\installed components",
+    r"^hklm\\system\\",
+    r"\\software\\wine\\(drives|dllredirects)",
+]
+REVIEW = [  # sometimes legitimate (COM plugins, file types), but they make Windows run code: read before importing
+    (r"\\(inprocserver32|localserver32|inprochandler32)(\\|$)", "registers a COM server (a DLL/EXE Windows will load)"),
+    (r"\\shell\\[^\\]+\\command(\\|$)", "a command run when a file type / URL is opened"),
+    (r"\\shellex(\\|$)", "a shell extension (loaded by explorer/file dialogs)"),
+    (r"\\software\\wine\\", "changes Wine's own configuration"),
+]
+
+
+def read_reg_text(path: str) -> str:
+    b = Path(path).read_bytes()
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return b.decode("utf-16")
+    try:
+        return b.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return b.decode("cp1252", errors="replace")
+
+
+def cmd_check(a) -> int:
+    text = read_reg_text(a.file)
+    blocked, review, key = [], [], None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            deleting = s.startswith("[-")
+            key = norm_path(s.strip("[]-"))
+            lk = "\\" + key.lower()
+            lk = lk.replace("\\wow6432node", "")
+            if any(re.search(p, lk) or re.search(p, key.lower().replace("\\wow6432node", "")) for p in BLOCK):
+                blocked.append(key)
+            else:
+                for p, why in REVIEW:
+                    if re.search(p, lk):
+                        review.append((key, why)); break
+            if deleting:
+                review.append((key, "DELETES this key and everything under it"))
+        elif key and re.match(r'^(".*"|@)\s*=\s*-\s*$', s):
+            review.append((key, f"deletes value {s.split('=')[0]}"))
+    for k, why in review:
+        print(f"fl-reg: review: {long_path(k)}: {why}")
+    for k in blocked:
+        print(f"fl-reg: BLOCKED: {long_path(k)}: autostart/persistence/system key, no plugin needs it")
+    if blocked:
+        print("fl-reg: not importing. Remove those keys from the file, or import anyway with --force if you know why "
+              "they're there.")
+        return 3
+    return 0
+
+
+def cmd_utf16(a) -> int:
+    text = read_reg_text(a.infile).replace("\r\n", "\n")
+    Path(a.outfile).write_bytes(b"\xff\xfe" + text.replace("\n", "\r\n").encode("utf-16-le"))
+    return 0
+
+
+# ---------------------------------------------------------------- export / find
+
+def cmd_export(a) -> int:
+    reg = Registry(a.prefix)
+    src = norm_path(a.key)
+    base, keys = reg.subtree(src)
+    if not keys:
+        print(f"fl-reg: {src} not found in {a.prefix}", file=sys.stderr)
+        return 1
+    dst = norm_path(a.to) if a.to else (other_view(src) if a.other_view else None)
+    if a.other_view and not dst:
+        print(f"fl-reg: {src} has no 32/64-bit counterpart (only HKLM\\Software and some HKCR keys are redirected)",
+              file=sys.stderr)
+        return 1
+    blocks = []
+    for k in keys:
+        new = dst + k.path[len(base):] if dst else None
+        blocks.append(reg_key_block(k, new))
+    sys.stdout.write(HEADER + "\n" + "\n\n".join(blocks) + "\n")
+    if dst:
+        print(f"fl-reg: {len(keys)} key(s) {src} -> {dst}", file=sys.stderr)
+    return 0
+
+
+def cmd_find(a) -> int:
+    pat = a.pattern.lower()
+    prefixes = [Path(a.prefix)] + (other_prefixes(Path(a.prefix)) if a.others else [])
+    total = 0
+    for p in prefixes:
+        reg = Registry(p)
+        hits = []
+        for k in reg.keys.values():
+            vals = [(n, r) for n, r in k.values.values() if pat in n.lower()]
+            if pat in k.path.lower() or vals:
+                hits.append((k, vals))
+        if not hits:
+            continue
+        print(f"== {p}  ({len(hits)} key(s))")
+        for k, vals in sorted(hits, key=lambda h: h[0].path.lower())[:60]:
+            print(f"  {k.path}")
+            for n, r in vals[:5]:
+                print(f"      {'@' if n == '@' else reg_str(n)}={wine_to_reg(r)[:100]}")
+        if len(hits) > 60:
+            print(f"  ... {len(hits) - 60} more")
+        total += len(hits)
+    if not total:
+        print(f"fl-reg: nothing matching '{a.pattern}' in {len(prefixes)} prefix(es)")
+    return 0
+
+
+# ---------------------------------------------------------------- diff (what an installer wrote)
+
+DIFF_NOISE = [r"^hklm\\system\\", r"\\software\\wine(\\|$)", r"\\explorer\\(mountpoints2|shell folders|user shell folders|recentdocs)",
+              r"^hkcu\\software\\microsoft\\windows\\currentversion\\explorer\\", r"\\software\\microsoft\\cryptography\\rng",
+              r"^hklm\\software\\(wow6432node\\)?microsoft\\windows nt\\currentversion\\(perflib|prefetcher)"]
+
+
+def cmd_diff(a) -> int:
+    old, new = Registry(a.old), Registry(a.new)
+    noisy = lambda p: any(re.search(n, p) for n in DIFF_NOISE)
+    added = [k for lk, k in new.keys.items() if lk not in old.keys and not noisy(lk)]
+    removed = [k for lk, k in old.keys.items() if lk not in new.keys and not noisy(lk)]
+    changed = []
+    for lk, k in new.keys.items():
+        o = old.keys.get(lk)
+        if o is None or noisy(lk):
+            continue
+        diff = [n for ln, (n, r) in k.values.items() if o.values.get(ln, (None, None))[1] != r]
+        gone = [n for ln, (n, r) in o.values.items() if ln not in k.values]
+        if diff or gone:
+            changed.append((k, diff, gone))
+    added_set = {k.path.lower() for k in added}
+    tops = [k for k in added if "\\".join(k.path.lower().split("\\")[:-1]) not in added_set]
+    out = []
+    out.append(f"registry: {len(added)} key(s) added, {len(changed)} changed, {len(removed)} removed")
+    for t in sorted(tops, key=lambda k: k.path.lower()):
+        sub = sum(1 for k in added if k.path.lower().startswith(t.path.lower() + "\\"))
+        out.append(f"  + {t.path}" + (f"  (+{sub} subkeys)" if sub else ""))
+        for n, r in list(t.values.values())[:6]:
+            out.append(f"      {'@' if n == '@' else reg_str(n)}={wine_to_reg(r)[:90]}")
+    for k, diff, gone in sorted(changed, key=lambda c: c[0].path.lower())[:40]:
+        bits = [f"{n}={wine_to_reg(k.values[n.lower()][1])[:60]}" for n in diff[:4]] + [f"-{n}" for n in gone[:2]]
+        out.append(f"  ~ {k.path}: " + ", ".join(bits))
+    for k in sorted(removed, key=lambda k: k.path.lower())[:20]:
+        out.append(f"  - {k.path}")
+    wow = [k for k in tops if "\\wow6432node\\" in k.path.lower()]
+    if wow:
+        out.append(f"note: {len(wow)} new key(s) are in the 32-bit view (Wow6432Node): a 32-bit installer wrote them. A 64-bit")
+        out.append("      plugin looks in HKLM\\Software\\... without Wow6432Node. If it can't find its settings or content:")
+        for k in wow[:5]:
+            out.append(f"        fl reg mirror '{k.path}'")
+    lk_all = [k.path for k in added] + [c[0].path for c in changed]
+    risky = [p for p in lk_all if any(re.search(b, "\\" + p.lower().replace("\\wow6432node", "")) for b in BLOCK)]
+    if risky:
+        out.append("WARNING: the installer wrote autostart/persistence keys:")
+        out += [f"        {p}" for p in risky[:10]]
+    text = "\n".join(out)
+    print(text)
+    if a.save:
+        full = [text, "", "# all added keys"] + [k.path for k in sorted(added, key=lambda k: k.path.lower())]
+        Path(a.save).write_text("\n".join(full) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- analyze a --regtrace log
+
+LINE_RE = re.compile(r"^([0-9a-f]{4,8}):(?:([0-9a-f]{4,8}):)?(.*)$")
+LOAD_RE = re.compile(r'^trace:loaddll:\w+ Loaded L"(.+?)" at ([0-9a-fA-F]+): (\w+)')
+CALL_RE = re.compile(r"^Call ([\w.]+)\.(\w+)\((.*)\) ret=([0-9a-f]+)$")
+RET_RE = re.compile(r"^Ret  ([\w.]+)\.(\w+)\(\) retval=([0-9a-f]+) ret=([0-9a-f]+)$")
+HANDLE_RE = re.compile(r"^trace:reg:Nt(?:OpenKeyEx|OpenKey|CreateKey|OpenKeyTransactedEx|CreateKeyTransacted) <- (0x[0-9a-f]+|\(nil\))")
+ARG_RE = re.compile(r'\s*([0-9a-fA-F]+)(?: L?"((?:[^"\\]|\\.)*)"(?:\.\.\.)?)?\s*(?:,|$)')
+
+# name without A/W -> (kind, subkey arg, value arg ('@' = default value), sam arg)
+FUNCS = {
+    "RegOpenKeyEx": ("open", 1, None, 3), "RegOpenKey": ("open", 1, None, None),
+    "RegCreateKeyEx": ("create", 1, None, 5), "RegCreateKey": ("create", 1, None, None),
+    "RegQueryValueEx": ("query", None, 1, None), "RegQueryValue": ("query", 1, "@", None),
+    "RegGetValue": ("query", 1, 2, None), "SHGetValue": ("query", 1, 2, None), "SHRegGetValue": ("query", 1, 2, None),
+    "RegSetValueEx": ("set", None, 1, None), "RegSetValue": ("set", 1, "@", None),
+    "RegSetKeyValue": ("set", 1, 2, None), "SHSetValue": ("set", 1, 2, None),
+}
+RELAY_INCLUDE = ";".join(f + s for f in FUNCS for s in "AW")
+NOISE = [r"^hk(lm|cu)\\software\\(wow6432node\\)?(microsoft|policies|wine)(\\|$)",
+         r"^hklm\\(system|hardware)\\", r"^hkcu\\(control panel|environment|keyboard layout)", r"^hkcr\\(\*|\.[^\\]+)(\\|$)"]
+ERRORS = {2: "missing", 3: "missing", 5: "access denied", 6: "bad handle", 87: "bad parameter"}
+
+
+def parse_args(s: str):
+    out = []
+    for m in ARG_RE.finditer(s):
+        if m.group(0) == "":
+            break
+        out.append((int(m.group(1), 16), unescape(m.group(2)) if m.group(2) is not None else None))
+    return out
+
+
+def module_class(path: str, how: str) -> str:
+    p = path.lower()
+    if how == "builtin" or "\\windows\\" in p:
+        return "wine"
+    if "\\image-line\\" in p:
+        return "il"
+    return "third"
+
+
+def cmd_analyze(a) -> int:
+    mods = defaultdict(dict)          # pid -> base -> (path, how)
+    bases = defaultdict(list)         # pid -> sorted bases
+    stacks = defaultdict(list)        # (pid, tid) -> pending calls
+    handles = {}                      # (pid, handle) -> (logical path, forced view or None)
+    bits = {}                         # pid -> 32 / 64 (from how predefined roots are printed)
+    events = []
+    with open(a.log, errors="replace") as fh:
+        for line in fh:
+            m = LINE_RE.match(line.rstrip("\n"))
+            if not m:
+                continue
+            pid, tid, rest = (m.group(1), m.group(2), m.group(3)) if m.group(2) else ("0", m.group(1), m.group(3))
+            if rest.startswith("trace:loaddll"):
+                lm = LOAD_RE.match(rest)
+                if lm:
+                    base = int(lm.group(2), 16)
+                    if base not in mods[pid]:
+                        bisect.insort(bases[pid], base)
+                    mods[pid][base] = (lm.group(1).replace("\\\\", "\\"), lm.group(3))
+                continue
+            if rest.startswith("trace:reg:"):
+                hm = HANDLE_RE.match(rest)
+                if hm and stacks[(pid, tid)]:
+                    stacks[(pid, tid)][-1]["handle"] = 0 if hm.group(1) == "(nil)" else int(hm.group(1), 16)
+                continue
+            if rest.startswith("Call "):
+                cm = CALL_RE.match(rest)
+                if cm and cm.group(2)[:-1] in FUNCS:
+                    stacks[(pid, tid)].append({"func": cm.group(2)[:-1], "args": parse_args(cm.group(3)), "handle": None})
+                continue
+            if rest.startswith("Ret  "):
+                rm = RET_RE.match(rest)
+                st = stacks[(pid, tid)]
+                if not rm or not st or st[-1]["func"] != rm.group(2)[:-1]:
+                    continue
+                c = st.pop()
+                kind, sk_i, val_i, sam_i = FUNCS[c["func"]]
+                args, retval, ret = c["args"], int(rm.group(3), 16), int(rm.group(4), 16)
+                if not args:
+                    continue
+                hkey = args[0][0]
+                v32 = hkey & 0xffffffff
+                view = None
+                if v32 in ROOTS and (hkey >> 32) in (0, 0xffffffff):
+                    bits.setdefault(pid, 64 if hkey >> 32 else 32)
+                    path = ROOTS[v32]
+                elif (pid, hkey) in handles:
+                    path, view = handles[(pid, hkey)]
+                else:
+                    path = None
+                if sk_i is not None and len(args) > sk_i and args[sk_i][1]:
+                    path = path + "\\" + args[sk_i][1].strip("\\") if path else None
+                if sam_i is not None and len(args) > sam_i:
+                    sam = args[sam_i][0]
+                    view = "64" if sam & 0x100 else "32" if sam & 0x200 else view
+                value = None
+                if val_i == "@":
+                    value = "@"
+                elif val_i is not None and len(args) > val_i:
+                    value = args[val_i][1] or "@"
+                if kind in ("open", "create") and retval == 0 and c["handle"] and path:
+                    handles[(pid, c["handle"])] = (path, view)
+                i = bisect.bisect_right(bases[pid], ret) - 1
+                mpath, how = mods[pid][bases[pid][i]] if i >= 0 else ("?", "?")
+                events.append({"pid": pid, "kind": kind, "path": path, "view": view, "value": value,
+                               "ret": retval, "module": mpath, "how": how, "hkey": hkey})
+
+    def effective(e):
+        if not e["path"]:
+            return None
+        b = bits.get(e["pid"], 64)
+        if (b == 32 and e["view"] != "64") or (b == 64 and e["view"] == "32"):
+            return wow32(e["path"])
+        return norm_path(e["path"])
+
+    reg = Registry(a.prefix)
+    others = None
+    probs = OrderedDict()             # (module, what, path, value) -> count
+    writes = defaultdict(Counter)
+    hidden = Counter()
+    mod_bits = {}
+    for e in events:
+        cls = module_class(e["module"], e["how"])
+        name = e["module"]
+        if a.module and a.module.lower() not in name.lower():
+            continue
+        p = effective(e)
+        mod_bits[name] = bits.get(e["pid"], 64)
+        if e["kind"] in ("set", "create") and e["ret"] == 0:
+            if cls != "wine" and p:
+                writes[name][(p, e["value"] if e["kind"] == "set" else None)] += 1
+            continue
+        if e["ret"] in (0, 234):
+            continue
+        if not a.all:
+            if cls == "wine":
+                hidden["Wine itself"] += 1; continue
+            if p and any(re.search(n, p.lower()) for n in NOISE):
+                hidden["Windows/Microsoft keys (normal probing)"] += 1; continue
+        what = ERRORS.get(e["ret"], f"error {e['ret']}")
+        if e["kind"] in ("set", "create"):
+            what = f"write failed ({what})"
+        elif what == "missing":
+            what = "missing value" if e["kind"] == "query" and e["value"] and (p is None or reg.has_key(p)) else "missing key"
+        probs.setdefault((name, what, p or f"<key handle {e['hkey']:#x}>", e["value"] if what == "missing value" else None), 0)
+        probs[(name, what, p or f"<key handle {e['hkey']:#x}>", e["value"] if what == "missing value" else None)] += 1
+
+    by_mod = defaultdict(list)
+    for (mod, what, p, val), n in probs.items():
+        by_mod[mod].append((what, p, val, n))
+    order = sorted(by_mod, key=lambda m: ({"third": 0, "il": 1, "wine": 2}[module_class(m, "")], m.lower()))
+
+    def find_alt(p, val):
+        """Where else the missing key/value exists: [(label, Registry, path)]."""
+        nonlocal others
+        cands = [x for x in [other_view(p)] if x] + hive_swap(p)
+        found = []
+        for c in cands:
+            if (reg.value(c, val) if val else reg.has_key(c)):
+                found.append(("this prefix", reg, c))
+        if not found:
+            if others is None:
+                others = [Registry(o) for o in other_prefixes(Path(a.prefix))]
+            for o in others:
+                for c in [p] + cands:
+                    if (o.value(c, val) if val else o.has_key(c)):
+                        found.append((str(o.prefix), o, c)); break
+        return found
+
+    out, fix = [], []
+    nprob = sum(len(v) for v in by_mod.values())
+    out.append(f"Registry lookups that failed: {nprob} in {len(by_mod)} module(s)  [{a.log}]")
+    for mod in order:
+        cls = module_class(mod, "")
+        tag = {"third": "", "il": "  (Image-Line: FL probing its own optional settings, mostly normal)", "wine": "  (Wine)"}[cls]
+        out.append("")
+        out.append(f"{Path(mod.replace(chr(92), '/')).name}  {mod_bits.get(mod, 64)}-bit  {mod}{tag}")
+        fix_mod = []
+        for what, p, val, n in by_mod[mod]:
+            label = f"{p}" + (f'  "{val}"' if val else "")
+            now = (reg.value(p, val) if val else reg.has_key(p)) if not p.startswith("<") else None
+            out.append(f"  {what:<14} {label}" + (f"  ({n}x)" if n > 1 else "") + ("  [exists now]" if now else ""))
+            if now or p.startswith("<") or cls == "wine" or what.startswith("write failed") or what in ("access denied",):
+                continue
+            alts = find_alt(p, val) if what.startswith("missing") else []
+            for where, r, c in alts[:2]:
+                if where == "this prefix":
+                    if other_view(p) and c.lower() == other_view(p).lower():
+                        why = "the other 32/64-bit view (a 32-bit installer + 64-bit plugin, or the reverse)"
+                    else:
+                        why = "HKCU/HKLM swapped (installed for 'just me' vs 'all users')"
+                    out.append(f"      -> found at {c}: {why}")
+                else:
+                    out.append(f"      -> found in another prefix {where} at {c}: the installer ran in the wrong prefix")
+            if cls != "third":
+                continue
+            if alts:
+                where, r, c = alts[0]
+                if val:
+                    k = r.key(c)
+                    fix_mod.append(f"; copied from {where}: {c}\n" + reg_key_block(k, p, only=[val.lower()]))
+                else:
+                    base, keys = r.subtree(c)
+                    blocks = [reg_key_block(k, p + k.path[len(base):]) for k in keys]
+                    fix_mod.append(f"; copied from {where}: {c}\n" + "\n\n".join(blocks))
+            elif val:
+                fix_mod.append(f"; TODO: fill in the value (REG_SZ assumed; for a number use dword:00000001)\n"
+                               f"[{long_path(p)}]\n{'@' if val == '@' else reg_str(val)}=\"\"")
+            elif what == "missing key":
+                fix_mod.append(f"; TODO: the plugin looked for this key; rerun the trace after importing to see which values it wants\n"
+                               f"[{long_path(p)}]")
+        if fix_mod:
+            fix.append(f"; ---- {mod} ({mod_bits.get(mod, 64)}-bit)\n" + "\n\n".join(dict.fromkeys(fix_mod)))
+        if writes.get(mod) and (a.writes or cls == "third"):
+            w = writes.pop(mod)
+            out.append(f"  wrote {sum(w.values())} value(s)/key(s), e.g.:")
+            for (p, val), n in list(w.items())[:12]:
+                out.append(f"      {p}" + (f'  "{val}"' if val else "  (key)"))
+    for mod, w in writes.items():
+        if a.writes or module_class(mod, "") == "third":
+            out.append("")
+            out.append(f"{Path(mod.replace(chr(92), '/')).name}  wrote {sum(w.values())} value(s)/key(s) (no failed lookups), e.g.:")
+            for (p, val), n in list(w.items())[:12]:
+                out.append(f"      {p}" + (f'  "{val}"' if val else "  (key)"))
+    if hidden:
+        out.append("")
+        out.append("hidden: " + ", ".join(f"{n} by {k}" for k, n in hidden.items()) + " (--all shows them)")
+    if not events:
+        out.append("")
+        out.append("no relayed registry calls in this log: was it recorded with `fl --regtrace`?")
+    if a.fix and fix:
+        Path(a.fix).write_text(HEADER + "\n; fl reg: registry entries the plugins above looked for and didn't find.\n"
+                               "; Check every TODO, delete what you don't want, then: fl reg import " + a.fix + "\n"
+                               "; Each fix can reveal the next lookup: run `fl --regtrace` again afterwards.\n\n"
+                               + "\n\n".join(fix) + "\n")
+        out.append(f"template: {a.fix}  (edit, then: fl reg import {a.fix})")
+    print("\n".join(out))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="fl-reg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("analyze"); p.add_argument("log"); p.add_argument("--prefix", required=True)
+    p.add_argument("--fix"); p.add_argument("--all", action="store_true"); p.add_argument("--writes", action="store_true")
+    p.add_argument("--module"); p.set_defaults(fn=cmd_analyze)
+    p = sub.add_parser("find"); p.add_argument("pattern"); p.add_argument("--prefix", required=True)
+    p.add_argument("--others", action="store_true"); p.set_defaults(fn=cmd_find)
+    p = sub.add_parser("export"); p.add_argument("key"); p.add_argument("--prefix", required=True)
+    p.add_argument("--to"); p.add_argument("--other-view", action="store_true"); p.set_defaults(fn=cmd_export)
+    p = sub.add_parser("diff"); p.add_argument("old"); p.add_argument("new"); p.add_argument("--save")
+    p.set_defaults(fn=cmd_diff)
+    p = sub.add_parser("check"); p.add_argument("file"); p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("utf16"); p.add_argument("infile"); p.add_argument("outfile"); p.set_defaults(fn=cmd_utf16)
+    sub.add_parser("relay-include").set_defaults(fn=lambda a: print(RELAY_INCLUDE) or 0)
+    a = ap.parse_args()
+    sys.exit(a.fn(a))
+
+
+if __name__ == "__main__":
+    main()

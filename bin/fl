@@ -9,7 +9,9 @@
 #   fl report [SESSION]    summary of the last (or given) session: crashes, xruns, Wine errors, plugins, marks
 #   fl issues              recurring problems across all sessions
 #   fl sessions            list recorded sessions
-#   fl install SETUP.exe   run an installer (FL, or a plugin's) in the prefix; the file's folder is mounted read-only
+#   fl install SETUP.exe   run an installer (FL, or a plugin's) in the prefix; the file's folder is mounted read-only;
+#                          prints what it wrote to the registry (saved in ~/.local/state/fl/installs/)
+#   fl reg ...             registry tools: misses, find, import, mirror, copy-from, add/query/delete (fl reg --help)
 #   fl wine ARGS...        run any wine command in the FL prefix, sandboxed (e.g. fl wine winecfg)
 #   fl shell [CMD]         a shell (or CMD) inside the sandbox: see exactly what FL can see
 #   fl windows             list every window Wine has open for FL (finds invisible/stuck dialogs)
@@ -22,6 +24,8 @@
 #                              --wayland  native Wayland instead of XWayland (Wine 11's driver still drops FL dialogs)
 #                              --x11      XWayland (the default)
 #                              --no-sandbox   run unconfined (debugging only)
+#                              --regtrace logs every registry lookup (launch, install, wine); afterwards lists the keys
+#                                         and values plugins looked for and didn't find (fl reg misses)
 #
 # Sandbox (bubblewrap): FL sees an empty $HOME except the prefix, ~/Music/FL (also mounted as Documents and M:)
 # and its log folder; no SSH keys, browser profiles, repos or dotfiles; system dirs read-only; no network unless
@@ -37,7 +41,9 @@ WINE_BUILD=${FL_WINE_BUILD:-$HOME/.local/share/wine-builds/wine-11.23-staging-am
 export WINEPREFIX=${FL_PREFIX:-$HOME/.local/share/wineprefixes/fl-studio}
 # err channel on, fixme spam off, every DLL load logged (tells which plugin was loading before a crash)
 export WINEDEBUG=${FL_WINEDEBUG:-fixme-all,+loaddll}
-export WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
+# mscoree/mshtml off: no Wine Mono / Gecko prompts. A .NET installer needs FL_DLLOVERRIDES="winemenubuilder.exe=d"
+# plus Wine Mono in the prefix.
+export WINEDLLOVERRIDES=${FL_DLLOVERRIDES:-"mscoree,mshtml=;winemenubuilder.exe=d"}
 MUSIC=${FL_MUSIC:-$HOME/Music/FL}
 QUANTUM=${FL_QUANTUM:-128}
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/fl
@@ -48,7 +54,7 @@ RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 RUNDIR=$RT/fl                        # sandbox /tmp (wineserver socket lives there) + info about the running sandbox
 SAVED=$STATE_DIR/saved-force-quantum
 KEEP_SESSIONS=60
-SANDBOX=1 ONLINE=0 DISPLAY_MODE=x11   # Wine's Wayland driver loses FL dialogs (2026-12); X11 is the default
+SANDBOX=1 ONLINE=0 REGTRACE=0 DISPLAY_MODE=x11   # Wine's Wayland driver loses FL dialogs (2026-12); X11 is the default
 mkdir -p "$SESSIONS" "$LIVE" "$MUSIC" "$RUNDIR/tmp"
 
 die() { echo "fl: $*" >&2; [[ -t 2 ]] || notify-send -a "FL Studio" "fl" "$*" 2>/dev/null || true; exit 1; }
@@ -117,6 +123,40 @@ join_argv() {
         XDG_RUNTIME_DIR="$RT" ${DISPLAY:+DISPLAY="$DISPLAY"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"})
 }
 sbx_join() { join_argv && "${JOIN[@]}" "$@"; }
+
+# in_prefix CMD...: run CMD in the FL prefix: inside FL's sandbox when FL is running (same wineserver), else a new one
+in_prefix() {
+  if join_argv 2>/dev/null; then "${JOIN[@]}" "$@"
+  else sbx -- sh -c '"$@"; rc=$?; wineserver -w; exit $rc' sh "$@"; fi
+}
+
+# --regtrace: Wine's relay log for the registry functions only (RelayInclude), +reg for the key handles they return,
+# +loaddll to tell which DLL made each call, +pid to keep processes apart. fl-reg analyze reads it back.
+enable_regtrace() {
+  local saved=$WINEDEBUG
+  WINEDEBUG=-all
+  in_prefix wine reg add 'HKCU\Software\Wine\Debug' /v RelayInclude /d "$(fl-reg relay-include)" /f >/dev/null 2>&1 \
+    || die "couldn't set up registry tracing in $WINEPREFIX"
+  WINEDEBUG="+pid,$saved,+relay,+reg"
+  [[ $saved == *+loaddll* ]] || WINEDEBUG+=",+loaddll"
+  echo "fl: registry tracing on (big log, a bit slower)"
+}
+
+# import_reg FILE [--force]: safety check, re-encode as UTF-16 (Wine reads UTF-8 .reg files as ANSI), reg import
+import_reg() {
+  local f=$1 force=${2:-} rc=0
+  [[ -f $f ]] || die "no such file: $f"
+  fl-reg check "$f" || rc=$?
+  (( rc == 0 )) || [[ $rc == 3 && $force == --force ]] || exit 1
+  fl-reg utf16 "$f" "$RUNDIR/tmp/fl-reg-import.reg"
+  WINEDEBUG=-all in_prefix wine reg import 'Z:\tmp\fl-reg-import.reg' 2>&1 | tr -d '\r'
+  rm -f "$RUNDIR/tmp/fl-reg-import.reg"
+}
+
+# registry_misses SESSION_DIR LOG: fl-reg analyze -> SESSION_DIR/registry.txt + regfix.reg
+registry_misses() {
+  fl-reg analyze "$2" --prefix "$WINEPREFIX" --fix "$1/regfix.reg" ${3:+"$3"} | tee "$1/registry.txt"
+}
 
 find_fl() {
   [[ -n ${FL_EXE:-} ]] && { echo "$FL_EXE"; return; }   # testing hook
@@ -190,6 +230,7 @@ finish_session() {
     notify-send -u critical "FL Studio crashed" "in $mod. Details: fl report" 2>/dev/null || true
   fi
   rm -f "$RUNDIR/info.json"
+  if (( REGTRACE )); then echo; registry_misses "$SESSION" "$SESSION/wine.log" || true; echo; fi
   echo "fl: session saved: $SESSION (crashes: $crashes, xruns: $xruns). Run: fl report"
   ls -1d "$SESSIONS"/20* 2>/dev/null | sort | head -n -$KEEP_SESSIONS | xargs -r rm -rf
 }
@@ -210,6 +251,7 @@ while :; do
     --x11) DISPLAY_MODE=x11; shift ;;
     --wayland) DISPLAY_MODE=wayland; shift ;;
     --no-sandbox) SANDBOX=0; shift ;;
+    --regtrace) REGTRACE=1; shift ;;
     *) break ;;
   esac
 done
@@ -264,11 +306,81 @@ case "${1:-}" in
   install)
     [[ -n ${2:-} && -f $2 ]] || die "usage: fl install /path/to/setup.exe"
     src=$(realpath "$2")
-    sbx --ro "$(dirname "$src")" /installer -- sh -c 'wine "$1"; wineserver -w' sh "/installer/$(basename "$src")" \
-      2>&1 | tee -a "$STATE_DIR/install.log"
+    rec=$STATE_DIR/installs/$(date +%Y-%m-%d_%H-%M-%S)_$(basename "$src" | tr -c 'A-Za-z0-9._-' _ | cut -c1-60)
+    mkdir -p "$rec/before" "$rec/after"
+    # registry before/after: shows what the installer wrote and where (32-bit view, HKCU vs HKLM...)
+    cp "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$rec/before/" 2>/dev/null || true
+    (( REGTRACE )) && enable_regtrace
+    echo "fl: running $(basename "$src") (sandboxed, network $( ((ONLINE)) && echo on || echo off )), log: $rec/install.log"
+    if (( REGTRACE )); then
+      sbx --ro "$(dirname "$src")" /installer -- sh -c 'wine "$1"; wineserver -w' sh "/installer/$(basename "$src")" \
+        >"$rec/install.log" 2>&1 || true
+    else
+      sbx --ro "$(dirname "$src")" /installer -- sh -c 'wine "$1"; wineserver -w' sh "/installer/$(basename "$src")" \
+        2>&1 | tee "$rec/install.log" || true
+    fi
+    cp "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$rec/after/" 2>/dev/null || true
+    echo
+    fl-reg diff "$rec/before" "$rec/after" --save "$rec/registry-changes.txt" || true
+    rm -rf "$rec/before" "$rec/after"
+    (( REGTRACE )) && { echo; registry_misses "$rec" "$rec/install.log" --writes; }
+    echo "fl: saved in $rec"
     exit ;;
   wine)
-    shift; sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
+    shift
+    if (( REGTRACE )); then   # e.g. a plugin's standalone .exe, a scanner, an activation tool
+      rec=$STATE_DIR/traces/$(date +%Y-%m-%d_%H-%M-%S)_$(basename "${1:-wine}" | tr -c 'A-Za-z0-9._-' _ | cut -c1-60)
+      mkdir -p "$rec"; enable_regtrace
+      sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@" >"$rec/wine.log" 2>&1 || true
+      registry_misses "$rec" "$rec/wine.log"; echo "fl: saved in $rec"; exit
+    fi
+    sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
+  reg)
+    shift; WINEDEBUG=-all
+    sub=${1:-help}; (( $# )) && shift
+    case $sub in
+      misses)   # misses [SESSION] [--all] [--module NAME]
+        d=$SESSIONS/latest
+        if [[ -n ${1:-} && $1 != -* ]]; then d=$1; [[ -d $d ]] || d=$SESSIONS/$1; [[ -d $d ]] || d=$STATE_DIR/installs/$1; [[ -d $d ]] || d=$STATE_DIR/traces/$1; shift; fi
+        [[ -d $d ]] || die "no such session: $d"
+        log=$d/wine.log; [[ -f $log ]] || log=$d/install.log
+        grep -qm1 'Call advapi32\.Reg\|Call kernelbase\.Reg' "$log" 2>/dev/null \
+          || die "$log has no registry trace: record one with  fl --regtrace  (or  fl --regtrace install SETUP.exe)"
+        fl-reg analyze "$log" --prefix "$WINEPREFIX" --fix "$d/regfix.reg" "$@" ;;
+      find)     # find PATTERN: search this prefix and other Wine prefixes (~/.wine, siblings, $FL_REG_PREFIXES)
+        [[ -n ${1:-} ]] || die "usage: fl reg find PATTERN"
+        fl-reg find "$1" --prefix "$WINEPREFIX" --others ;;
+      import)   # import FILE.reg [--force]
+        [[ -n ${1:-} ]] || die "usage: fl reg import FILE.reg [--force]"
+        import_reg "$@" ;;
+      mirror)   # mirror KEY: copy KEY to the other 32/64-bit view
+        [[ -n ${1:-} ]] || die "usage: fl reg mirror 'HKLM\Software\Wow6432Node\Vendor\Plugin'"
+        fl-reg export "$1" --prefix "$WINEPREFIX" --other-view >"$RUNDIR/tmp/fl-reg-mirror.reg" || exit 1
+        import_reg "$RUNDIR/tmp/fl-reg-mirror.reg" "${2:-}"; rm -f "$RUNDIR/tmp/fl-reg-mirror.reg" ;;
+      copy-from) # copy-from PREFIX KEY: an installer ran in another prefix (e.g. ~/.wine)
+        [[ -n ${2:-} && -f $1/system.reg ]] || die "usage: fl reg copy-from ~/.wine 'HKLM\Software\Vendor\Plugin'"
+        fl-reg export "$2" --prefix "$1" >"$RUNDIR/tmp/fl-reg-copy.reg" || exit 1
+        import_reg "$RUNDIR/tmp/fl-reg-copy.reg" "${3:-}"; rm -f "$RUNDIR/tmp/fl-reg-copy.reg" ;;
+      export)   # export KEY [FILE]: as a .reg file (stdout without FILE)
+        [[ -n ${1:-} ]] || die "usage: fl reg export KEY [FILE.reg]"
+        if [[ -n ${2:-} ]]; then fl-reg export "$1" --prefix "$WINEPREFIX" >"$2"; else fl-reg export "$1" --prefix "$WINEPREFIX"; fi ;;
+      add|query|delete|copy)   # straight to Wine's reg.exe (add /reg:32 for the 32-bit view)
+        in_prefix wine reg "$sub" "$@" 2>&1 | tr -d '\r' ;;
+      *)
+        cat <<'USAGE'
+fl reg misses [SESSION] [--all] [--module NAME]   keys/values plugins looked for and didn't find (after fl --regtrace)
+fl reg find PATTERN                    search this prefix and your other Wine prefixes for a key or value name
+fl reg import FILE.reg [--force]       import (checks for autostart/persistence keys first; --force to override)
+fl reg mirror KEY                      copy KEY to the other 32/64-bit view (Wow6432Node <-> 64-bit)
+fl reg copy-from PREFIX KEY            copy KEY from another Wine prefix (an installer that ran in ~/.wine)
+fl reg export KEY [FILE.reg]           KEY and its subkeys as a .reg file
+fl reg add|query|delete|copy ARGS      Wine's reg.exe, e.g.
+    fl reg add 'HKLM\Software\Vendor\Plugin' /v InstallDir /d 'C:\Program Files\Vendor\Plugin' /f
+    fl reg add 'HKLM\Software\Vendor\Plugin' /v Version /t REG_DWORD /d 3 /f /reg:32     (32-bit view)
+USAGE
+        ;;
+    esac
+    exit ;;
   shell)
     shift; (( $# )) || set -- bash; sbx -- "$@"; exit ;;
   kill)
@@ -313,7 +425,7 @@ case "${1:-}" in
       else echo "$(basename "$d")  (running or unfinished)"; fi
     done; exit ;;
   -h|--help)
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit ;;
+    sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit ;;
 esac
 
 exe=$(find_fl)
@@ -335,6 +447,7 @@ if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then
   sleep 1
 fi
 
+(( REGTRACE )) && enable_regtrace
 studio_on
 start_session "$exe"
 trap 'cleanup $?' EXIT

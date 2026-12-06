@@ -126,6 +126,64 @@ The FL installer pulls in Microsoft Edge WebView2. Its updater (`MicrosoftEdgeUp
 - After FL exits, `fl` waits 15 s for Wine to wind down, then runs `wineserver -k`.
 - `fl kill` stops everything.
 
+## Registry lookups that fail (`fl --regtrace`, `fl reg`)
+
+**Symptom:** a plugin scans fine but won't open, opens without its content, or asks for activation every time. Its
+installer wrote registry keys, and the DLL reads them at load time. Wine doesn't print an error for a lookup that
+finds nothing, because on Windows that's normal (programs probe optional keys all the time).
+
+**What Wine can tell you:** three debug channels together show each lookup, its result and who made it.
+- **`+relay`** logs calls into Wine's DLLs with their arguments and return values. A Wine-side registry setting,
+  `HKCU\Software\Wine\Debug\RelayInclude`, limits it to the functions listed (`RegOpenKeyExA;RegOpenKeyExW;...`;
+  `fl-reg relay-include` prints the list `fl` uses). Without it, relay logs every call and FL crawls.
+  ```
+  0020:0024:Call advapi32.RegOpenKeyExA(ffffffff80000002,140002000 "Software\\FakeVendor\\Synth",00000000,00020019,0024fe50) ret=14000103b
+  0020:0024:Ret  advapi32.RegOpenKeyExA() retval=00000002 ret=14000103b
+  ```
+  `retval=2` is `ERROR_FILE_NOT_FOUND`. The predefined root shows up sign-extended (`ffffffff80000002` = HKLM) in a
+  64-bit process and as `80000002` in a 32-bit one, so the log itself tells which registry view the caller sees.
+- **`+reg`** gives the handle each successful open returned (`trace:reg:NtOpenKeyEx <- 0x38`). The later
+  `RegQueryValueExA(00000038,"InstallDir",...)` only names the handle, so this maps the handle back to a key path.
+- **`+loaddll`** gives every module's load address (`Loaded L"C:\\...\\Synth_x64.dll" at 0000000180000000:
+  native`). The `ret=` address of each call falls inside the module that made it: the nearest load address below it.
+- **`+pid`** prefixes each line with the process id. Thread ids get reused across processes, and FL runs 32-bit
+  plugins in a separate bridge process with its own modules and its own registry view.
+
+**Redirection:** `fl-reg analyze` replays the log and applies WoW64 redirection itself. For a 32-bit caller,
+`HKLM\Software\X` means `HKLM\Software\Wow6432Node\X`, and `HKCR\CLSID` / `Interface` / ... mean
+`HKCR\Wow6432Node\...`. `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` in the access mask override that.
+
+**Hints:** for each miss it checks the prefix's registry files for the same key in the other view, in the other hive
+(HKCU/HKLM), and in other prefixes (`~/.wine`, the FL prefix's siblings, `$FL_REG_PREFIXES`). Where it finds one,
+it copies that data into `regfix.reg`.
+
+Tested with tiny 64-bit and 32-bit probe programs (built like `tools/wenum.c`). They read keys a fake 32-bit
+"installer" had written: the 64-bit probe missed `HKLM\Software\FakeVendor\Synth`, and the trace pointed at
+`Wow6432Node\FakeVendor\Synth`. Importing the generated `regfix.reg` made the next trace clean.
+
+**Wine's registry files**, which `fl-reg` reads directly:
+- `system.reg` is HKLM and `user.reg` is HKCU (keys are relative to `REGISTRY\Machine` /
+  `REGISTRY\User\S-1-5-21-0-0-0-1000`).
+- Strings use C-style escapes; non-ASCII characters are written as `\xHHHH`.
+- `REG_EXPAND_SZ` and `REG_MULTI_SZ` are written as `str(2):"..."` and `str(7):"..."`, which isn't valid `.reg`
+  syntax, so exports turn them into `hex(2):` / `hex(7):`.
+- A key that only has subkeys isn't written at all.
+- wineserver saves the files about every 30 s after a change and when it exits, so they can lag behind a running
+  Wine.
+
+**`reg import` and UTF-8:** Wine's `reg import` reads a `.reg` file without a UTF-16 BOM as ANSI: `C:\Users\José`
+came out as `JosÃ©`. `fl reg import` re-encodes to UTF-16LE first.
+
+**What an installer wrote:** `fl install` copies `system.reg`/`user.reg` before the installer starts and again after
+`wineserver -w` (the server saves on exit), then diffs them key by key. Keys under `Wow6432Node` are flagged with the
+`fl reg mirror` command that copies them to the 64-bit view.
+
+**Import safety:** `fl-reg check` runs before every import. It blocks keys that make Windows run something
+automatically, which no plugin needs: `Run`/`RunOnce`, `Winlogon`, Image File Execution Options, services under
+`HKLM\System`, policies, Active Setup, shell-execute hooks, and Wine's drive mappings. It flags COM servers
+(`InprocServer32`), file-type commands and deletions for review. In the sandbox those keys couldn't reach your
+Linux session anyway, but they would run inside every Wine process in the prefix.
+
 ## Sandbox notes
 
 - Everything Wine runs goes through `sbx()` in `bin/fl` (bubblewrap).

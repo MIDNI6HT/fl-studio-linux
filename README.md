@@ -10,6 +10,9 @@ below is explained in [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 - **Fixes for errors you probably searched for**: FLEX "plugin could not be opened", "The driver was not enabled",
   clicks landing below the cursor, black boxes when dragging samples, a blank white window stealing input,
   FL covering your bar on Hyprland, sharps/flats missing, the installer hanging on Microsoft Edge WebView2.
+- **Registry tools for plugins that won't load**: `fl --regtrace` lists the registry keys and values each plugin DLL
+  looked for and didn't find. `fl install` shows what an installer wrote and where. `fl reg` recreates or moves the
+  keys (with a check that refuses autostart keys). Also: how to extract installers that won't run under Wine.
 
 Tested on: Arch Linux (Omarchy), Hyprland 0.56 (Wayland, FL through XWayland), PipeWire 1.6, kernel 7.2,
 Wine 11.23 staging (Kron4ek wow64 build), FL Studio 2026 (26.1.7). The `fl` launcher, fonts and registry fixes are
@@ -48,7 +51,9 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | `fl --online` | allow network (sign-in, registration, FL Cloud, plugin activation, FLEX pack downloads) |
 | `fl --wayland` | Wine's native Wayland driver instead of XWayland (still loses FL dialogs in Wine 11) |
 | `fl setup` | create or repair the prefix (fonts, crash capture, Edge updater off) |
-| `fl install SETUP.exe` | run any installer (FL, VST plugins) in the prefix |
+| `fl install SETUP.exe` | run any installer (FL, VST plugins) in the prefix, then show what it wrote to the registry |
+| `fl --regtrace` | launch FL logging every registry lookup; on exit, list what plugins looked for and didn't find (also `fl --regtrace install X.exe`, `fl --regtrace wine X.exe`) |
+| `fl reg ...` | registry tools: `misses`, `find`, `import`, `mirror`, `copy-from`, `export`, `add`/`query`/`delete` ([details](#plugins-installers-and-the-registry)) |
 | `fl wine ARGS` | any Wine command in the prefix, e.g. `fl wine winecfg`, `fl wine regedit` |
 | `fl shell` | a shell inside the sandbox: see exactly what FL can see |
 | `fl windows` | list every window Wine has open for FL (find invisible / stuck dialogs) |
@@ -77,6 +82,8 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | **App launcher does nothing** when FL is already running | second instance | `fl` focuses the running window instead (Hyprland) |
 | Error dialogs are **invisible** but FL won't take clicks (native Wayland driver) | winewayland drops some modal dialog surfaces | use the default X11 mode; `fl close-dialogs` closes stuck message boxes |
 | **Crackles / xruns** | buffer too small, CPU governor, other audio apps | `fl -q 256`, check `fl report` (xruns are logged with timestamps), `fl stats` |
+| **Plugin scans fine but won't open**, opens with no sound / no presets / "content not found", asks for a serial again every time, or says it isn't installed | the plugin DLL reads a registry key at load time (install folder, content/samples folder, license) that its installer wrote somewhere else or never wrote | `fl --regtrace`, open the plugin, quit FL: you get the keys it looked for and a `.reg` template. See [Plugins, installers and the registry](#plugins-installers-and-the-registry) |
+| **Plugin installer "finishes" but the plugin can't find its stuff**, or the installer errors out / crashes under Wine | a 32-bit installer wrote under `Wow6432Node` (64-bit plugins don't look there), installed "for me" (HKCU) when the plugin reads HKLM, ran in another prefix (`~/.wine`), or died before writing anything | `fl install` prints the keys it wrote, with the fix (`fl reg mirror ...`). If it won't run: [extract it instead](#when-the-installer-wont-run-extract-it) |
 | A plugin crashes FL | — | `fl report` shows which DLL was loading and a winedbg backtrace (`crash.txt`) |
 | Need more detail from Wine | — | `FL_WINEDEBUG='fixme-all,+loaddll,+seh' fl` (exceptions with addresses go to the session's `wine.log`) |
 
@@ -102,6 +109,145 @@ fl wine reg add 'HKCU\Software\Wine\WineASIO' /v 'Number of outputs' /t REG_DWOR
 # then in FL: Options -> Audio settings -> Device: WineASIO
 ```
 
+## Plugins, installers and the registry
+
+Plugin installers write registry keys, and some plugins (mostly VST2 DLLs) read those keys when FL loads them: where
+they're installed, where their samples/presets/wavetables live, their license or serial, a version. On Windows that
+works. Under Wine it often doesn't, and the plugin rarely says why: it scans fine in Plugin Manager, then won't open,
+or opens with no content, or asks for activation every time. Official installers do this, and repackaged or
+community-made installers do it more often.
+
+How the keys end up missing:
+- **32-bit installer, 64-bit plugin.** A 32-bit installer writing `HKLM\Software\Vendor` actually writes
+  `HKLM\Software\Wow6432Node\Vendor` (WoW64 registry redirection, same as Windows). A 64-bit plugin reading
+  `HKLM\Software\Vendor` doesn't find it. The reverse happens with 32-bit plugins (FL runs them in its bridge).
+- **HKCU vs HKLM.** Installed "just for me" (HKCU), but the plugin only reads HKLM, or the other way round.
+- **Wrong prefix.** The installer was double-clicked or run with plain `wine`, so it went to `~/.wine` instead of
+  FL's prefix. Always use `fl install`.
+- **The installer died before writing** (needs .NET, a VC++ runtime, network for activation, or a Windows version check).
+- **Hand-written keys with typos**, or the wrong value type (REG_SZ vs REG_DWORD).
+
+### 1. Find what the plugin is looking for
+
+```sh
+fl --regtrace            # open the plugin (or the project that fails), then quit FL
+```
+
+After FL exits you get every failed lookup, grouped by the DLL that made it, with hints:
+
+```
+Synth_x64.dll  64-bit  C:\Program Files\VSTPlugins\Synth_x64.dll
+  missing key    HKLM\Software\Vendor\Synth
+      -> found at HKLM\Software\Wow6432Node\Vendor\Synth: the other 32/64-bit view (a 32-bit installer + 64-bit plugin, or the reverse)
+  missing value  HKCU\Software\Vendor\Synth  "ContentPath"
+template: ~/.local/state/fl/sessions/<date>/regfix.reg  (edit, then: fl reg import ...)
+```
+(Vendor and plugin names are placeholders.)
+
+- **Template:** `regfix.reg` holds what was missing. It's pre-filled when the data exists somewhere else (other view,
+  other hive, another Wine prefix); otherwise each entry is a `TODO` for you to fill in.
+- **Filtering:** lookups by Wine itself and normal Windows/Microsoft probes are hidden; FL's own lookups are listed
+  last (FL probes lots of optional settings, so misses there are mostly normal). `fl reg misses --all` shows
+  everything, `--module NAME` one DLL.
+- **Run it again after each fix.** A plugin that can't open its key never asks for the values inside it, so each
+  fix can reveal the next lookup.
+- **Other programs:** `fl --regtrace wine "C:\Program Files\Vendor\Tool.exe"` traces a standalone app or activation
+  tool; `fl reg misses SESSION` re-reads an older trace.
+
+### 2. See what an installer wrote
+
+`fl install SETUP.exe` compares the registry before and after and prints it (saved in `~/.local/state/fl/installs/`):
+
+```
+registry: 3 key(s) added, 0 changed, 0 removed
+  + HKLM\Software\Wow6432Node\Vendor\Synth
+      "InstallDir"="C:\\Program Files (x86)\\Vendor\\Synth"
+note: 1 new key(s) are in the 32-bit view (Wow6432Node): a 32-bit installer wrote them. ...
+        fl reg mirror 'HKLM\Software\Wow6432Node\Vendor\Synth'
+```
+
+- **Failed writes:** `fl --regtrace install SETUP.exe` also logs every registry call the installer made, including
+  writes that failed.
+- **Autostart warning:** the diff warns if the installer added autostart/persistence keys (`Run`, services...).
+
+### 3. Make the keys yourself
+
+```sh
+fl reg import regfix.reg                       # the template from step 1, after you've checked it
+fl reg mirror 'HKLM\Software\Wow6432Node\Vendor\Synth'   # copy a key to the other 32/64-bit view
+fl reg copy-from ~/.wine 'HKLM\Software\Vendor\Synth'     # the installer ran in the wrong prefix
+fl reg find synth                              # where is it? searches FL's prefix, ~/.wine and sibling prefixes
+fl reg add 'HKLM\Software\Vendor\Synth' /v InstallDir /d 'C:\Program Files\Vendor\Synth' /f
+fl reg add 'HKLM\Software\Vendor\Synth' /v Version /t REG_DWORD /d 3 /f /reg:32     # 32-bit plugin's view
+fl reg query 'HKLM\Software\Vendor\Synth'
+```
+
+Rules that save time:
+- **Paths:** use Windows paths (`C:\...`) as the plugin sees them, and point them at folders that exist in the
+  prefix (`~/.local/share/wineprefixes/fl-studio/drive_c/...`) or under `~/Music/FL`. The sandbox can't see the rest
+  of your home.
+- **Which view:** 64-bit plugins read the plain path, 32-bit ones read `Wow6432Node`. `HKCU\Software` is shared by
+  both.
+- **When FL reads them:** keys are read when the plugin loads. Close and reopen the plugin (or FL) after a change.
+  `fl reg` works while FL runs, in the same Wine session.
+- **Safety:** `fl reg import` refuses autostart and persistence keys (`Run`/`RunOnce`, services, `Winlogon`, Image
+  File Execution Options, policies, `AppInit_DLLs`...). No plugin needs those. It also flags COM-server and
+  file-association keys for review. `--force` overrides, but read the file first, especially a `.reg` you
+  downloaded.
+- **Encoding:** `.reg` files can be UTF-8; `fl reg import` re-encodes them to UTF-16, because Wine's `reg import`
+  reads UTF-8 as ANSI and mangles accented paths.
+
+### When the installer won't run: extract it
+
+Many installers are archives with a script. Extracting runs none of the installer's code, so it also gets you past
+installers that crash under Wine, refuse to run offline, insist on a Windows version, or are a repackage you'd rather
+not execute. Work in an empty folder.
+
+| Installer (how to tell) | Tool | Command |
+|---|---|---|
+| **Inno Setup** (`innoextract -i setup.exe` recognizes it; "Inno Setup" in the file's strings) | [innoextract](https://constexpr.org/innoextract/) (`pacman -S innoextract`, `apt install innoextract`) | `innoextract -e -d out setup.exe` (folders named after Inno constants: `app` = the install folder, `commonpf64`, `cf`...). `-l` lists, `--password` for protected ones. Very new Inno versions may need a newer innoextract build |
+| **NSIS** ("Nullsoft" in the strings) | 7-Zip (`pacman -S 7zip`, `apt install 7zip`) | `7z x -oout setup.exe`. Some older 7-Zip releases also write the script as `[NSIS].nsi`: its `WriteRegStr`/`WriteRegDWORD` lines are the registry entries |
+| **MSI** (`.msi`, or an .exe that unpacks one into `%TEMP%`) | msitools (`pacman -S msitools`, `apt install msitools`) | `msiextract -C out setup.msi` (files), `msiinfo export setup.msi Registry` (the registry entries, see below). Or Wine's own: `fl wine msiexec /a setup.msi /qb TARGETDIR='C:\extracted'` |
+| **InstallShield** (`data1.cab` + `data1.hdr` inside) | unshield (`pacman -S unshield`, `apt install unshield`) | `unshield -d out x data1.cab` |
+| **.cab**, Microsoft self-extractors | cabextract | `cabextract -d out file.exe` |
+| **zip / 7z / RAR self-extractors**, anything else | bsdtar (libarchive, usually installed), 7-Zip | `bsdtar -xf setup.exe -C out` or `7z x -oout setup.exe` |
+
+Then:
+- **Plugin files:** copy the DLL into the prefix: VST2 into `drive_c/Program Files/VSTPlugins/` (or wherever your FL
+  Plugin Manager scans), VST3 bundles into `drive_c/Program Files/Common Files/VST3/`. Copy content folders where
+  the plugin expects them.
+- **Registry:** recreate the installer's entries by hand, and only the plugin's own keys (usually
+  `Software\<Vendor>\<Product>`), then rescan in Plugin Manager.
+
+Where the installer keeps its registry entries:
+- **MSI:** `msiinfo export setup.msi Registry` prints the Registry table (columns `Registry Root Key Name Value
+  Component_`):
+  - `Root`: 0 = HKCR, 1 = HKCU, 2 = HKLM, 3 = HKU, -1 = HKLM for an all-users install, HKCU otherwise.
+  - Values: `[INSTALLDIR]`-style values are MSI properties, so substitute the real folder. `#123` is a DWORD, `#x...`
+    binary, `#%...` an expandable string. A `Name` of `+`, `-` or `*` creates/deletes the key itself.
+- **NSIS:** the `[NSIS].nsi` script, if your 7-Zip wrote one (`WriteRegStr HKLM "Software\Vendor" "Path" "$INSTDIR"`).
+- **Inno Setup:** innoextract doesn't print the `[Registry]` section. Either:
+  - **Throwaway prefix:** run the installer once in a test prefix and read the diff, then copy only the keys you
+    want:
+    ```sh
+    export FL_PREFIX=/tmp/fl-test; fl setup && fl install setup.exe     # diff printed at the end
+    unset FL_PREFIX; fl reg copy-from /tmp/fl-test 'HKLM\Software\Vendor\Synth'
+    ```
+  - **innounp** (a Windows tool, `innounp -x -m setup.exe` writes `install_script.iss`), run sandboxed with
+    `fl wine`.
+- **Anything:** the throwaway-prefix diff works for every installer type, and `fl --regtrace` on the plugin tells
+  you what it actually reads, which is what matters.
+
+Getting a stubborn installer to run instead:
+- **.NET installer** (crashes at once; `mscoree` in `fl install`'s log): `fl` turns Wine Mono off. Run
+  `FL_DLLOVERRIDES="winemenubuilder.exe=d" fl install setup.exe` with Wine Mono installed in the prefix.
+- **"MSVCP140.dll / VCRUNTIME140.dll not found"**: `fl install VC_redist.x64.exe` (and `.x86` for 32-bit plugins)
+  from Microsoft first.
+- **Activation or download step**: `fl --online install setup.exe`. Offline is the default.
+- **"Requires Windows 10"**: `fl wine winecfg` → Windows version.
+- **Can't find your VST folder**: point it at `C:\Program Files\VSTPlugins`. Some read
+  `HKLM\Software\VST\VSTPluginsPath`: `fl reg add 'HKLM\Software\VST' /v VSTPluginsPath /d 'C:\Program Files\VSTPlugins' /f`.
+
 ## The sandbox
 
 FL runs in [bubblewrap](https://github.com/containers/bubblewrap):
@@ -122,6 +268,7 @@ Wine's `Z:` drive shows the sandbox, not your real `/`. Known gaps:
 ```
 bin/fl                     launcher (setup, install, sandbox, studio mode, session recorder, debugging commands)
 bin/fl-report              turns a session's logs into summary.md/json, groups recurring issues
+bin/fl-reg                 registry tools behind fl reg / --regtrace / install diff (analyze, find, export, diff, check)
 shim/noshape.c             LD_PRELOAD shim: no X shape masks on ARGB windows (black-box fix)
 hyprland/fl-studio.lua     Hyprland window rules + hooks (tiling, click offset, hidden window, focus, below-bar)
 tools/wenum.c, wclose.c    tiny Win32 tools behind `fl windows` / `fl close-dialogs` (build: tools/build.sh)
@@ -144,5 +291,7 @@ FL Studio PipeWire, FL Studio WineASIO, FL Studio low latency Linux, FL Studio B
 FLEX not working Wine, FLEX could not be opened, Problems loading the project plugin could not be opened,
 The driver was not enabled FL Studio, FL Studio MIDI FAIL PipeWire-System, FL Studio click offset, FL Studio mouse
 offset Wine, FL Studio black box drag, FL Studio black rectangle transparency, FL Studio blank white window Wine,
-FL Studio covers waybar, FL Studio Edge WebView2 installer hang, WINTRUST_DefaultVerify 80096004, Image-Line Linux,
+FL Studio covers waybar, FL Studio Edge WebView2 installer hang, VST plugin not loading Wine, VST2 registry Wine,
+plugin installer Wine registry, Wow6432Node Wine, wine reg add plugin, innoextract VST, extract plugin installer Linux,
+FL Studio plugin could not be loaded Linux, WINTRUST_DefaultVerify 80096004, Image-Line Linux,
 music production Linux, DAW on Linux.</sub>

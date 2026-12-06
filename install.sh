@@ -19,7 +19,8 @@ fi
 
 install -Dm755 bin/fl "$BIN/fl"
 install -Dm755 bin/fl-report "$BIN/fl-report"
-echo "installed $BIN/fl and $BIN/fl-report"
+install -Dm755 bin/fl-reg "$BIN/fl-reg"
+echo "installed $BIN/fl, $BIN/fl-report and $BIN/fl-reg"
 
 make -C shim -s PREFIX="$LIB" install && echo "installed $LIB/noshape.so (fixes black boxes behind transparent windows)"
 

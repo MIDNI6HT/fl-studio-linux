@@ -11,7 +11,7 @@ from pathlib import Path
 STATE = Path.home() / ".local/state/fl"
 SESSIONS = STATE / "sessions"
 
-ERR_RE = re.compile(r"^[0-9a-f]{4}:(err|fixme|warn):([\w-]+):(\w+)\s*(.*)$")
+ERR_RE = re.compile(r"^(?:[0-9a-f]{4,8}:){1,2}(err|fixme|warn):([\w-]+):(\w+)\s*(.*)$")
 EXC_RE = re.compile(r"Unhandled exception: (.+?) in (\d+)-bit code \(0x([0-9a-f]+)\)")
 FRAME_RE = re.compile(r"^\s*=?>?\s*(\d+)\s+0x[0-9a-f]+\s+(?:(.+?)\s+)?in\s+(\S+)(?:\s+\((\+0x[0-9a-f]+)\))?", re.I)
 LOADDLL_RE = re.compile(r'trace:loaddll:.*Loaded L"(.+?)" at [0-9a-fA-F]+: (\w+)')
