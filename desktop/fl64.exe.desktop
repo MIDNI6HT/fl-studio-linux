@@ -1,0 +1,12 @@
+[Desktop Entry]
+# Named after FL's window class (fl64.exe) so docks and bars that look icons up by class find this entry.
+Type=Application
+Name=FL Studio
+GenericName=Digital Audio Workstation
+Comment=FL Studio under Wine, sandboxed (fl launcher)
+Exec=fl
+Icon=fl-studio
+Terminal=false
+StartupWMClass=fl64.exe
+Categories=AudioVideo;Audio;Midi;Music;
+Keywords=daw;music;beat;wine;flstudio;fruity;loops;

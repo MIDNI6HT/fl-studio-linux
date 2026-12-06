@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# fl: run FL Studio under Wine (Kron4ek staging build, own prefix) in "studio mode", sandboxed,
+# recording every run so problems can be found and fixed later.
+#
+#   fl setup               create/repair the Wine prefix (fonts FLEX needs, crash capture, Edge updater off)
+#   fl [FLAGS]             launch FL Studio
+#   fl mark [NOTE]         timestamp "something just went wrong" in the running session (asks via fuzzel if no NOTE)
+#   fl hang                FL frozen? dump every FL thread's backtrace into the session (then kill it if needed)
+#   fl report [SESSION]    summary of the last (or given) session: crashes, xruns, Wine errors, plugins, marks
+#   fl issues              recurring problems across all sessions
+#   fl sessions            list recorded sessions
+#   fl install SETUP.exe   run an installer (FL, or a plugin's) in the prefix; the file's folder is mounted read-only
+#   fl wine ARGS...        run any wine command in the FL prefix, sandboxed (e.g. fl wine winecfg)
+#   fl shell [CMD]         a shell (or CMD) inside the sandbox: see exactly what FL can see
+#   fl windows             list every window Wine has open for FL (finds invisible/stuck dialogs)
+#   fl close-dialogs       close FL's message boxes (an invisible modal dialog blocking all clicks)
+#   fl stats               live PipeWire view (quantum, DSP load, ERR = xruns)
+#   fl kill                kill everything in the prefix and restore audio settings
+#
+# FLAGS (before the command): -q FRAMES  buffer size (default 128 = 2.7 ms @ 48 kHz)
+#                              --online   allow network (sign-in, updates, plugin activation); off by default
+#                              --wayland  native Wayland instead of XWayland (Wine 11's driver still drops FL dialogs)
+#                              --x11      XWayland (the default)
+#                              --no-sandbox   run unconfined (debugging only)
+#
+# Sandbox (bubblewrap): FL sees an empty $HOME except the prefix, ~/Music/FL (also mounted as Documents and M:)
+# and its log folder; no SSH keys, browser profiles, repos or dotfiles; system dirs read-only; no network unless
+# --online; only PipeWire, Wayland (or X11), GPU, ntsync and the ALSA sequencer (MIDI) are passed in; a clean env.
+#
+# Studio mode forces PipeWire's graph quantum while FL runs (WineASIO follows it, "Fixed buffersize"=1) and
+# restores it when FL exits. Each run is recorded in ~/.local/state/fl/sessions/<date>/: wine.log (Wine errors,
+# DLL loads), crash.txt (winedbg backtraces), hang-*.txt, xruns.log, marks.log, kernel.log, coredumps.log,
+# meta.json, summary.md.
+set -euo pipefail
+
+WINE_BUILD=${FL_WINE_BUILD:-$HOME/.local/share/wine-builds/wine-11.23-staging-amd64-wow64}
+export WINEPREFIX=${FL_PREFIX:-$HOME/.local/share/wineprefixes/fl-studio}
+# err channel on, fixme spam off, every DLL load logged (tells which plugin was loading before a crash)
+export WINEDEBUG=${FL_WINEDEBUG:-fixme-all,+loaddll}
+export WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
+MUSIC=${FL_MUSIC:-$HOME/Music/FL}
+QUANTUM=${FL_QUANTUM:-128}
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/fl
+SESSIONS=$STATE_DIR/sessions
+LIBDIR=${FL_LIBDIR:-$HOME/.local/lib/fl}   # noshape.so, wenum.exe, wclose.exe (mounted read-only in the sandbox)
+LIVE=$STATE_DIR/live                 # mounted into the sandbox; the prefix's AeDebug writes crash.txt here
+RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+RUNDIR=$RT/fl                        # sandbox /tmp (wineserver socket lives there) + info about the running sandbox
+SAVED=$STATE_DIR/saved-force-quantum
+KEEP_SESSIONS=60
+SANDBOX=1 ONLINE=0 DISPLAY_MODE=x11   # Wine's Wayland driver loses FL dialogs (2026-12); X11 is the default
+mkdir -p "$SESSIONS" "$LIVE" "$MUSIC" "$RUNDIR/tmp"
+
+die() { echo "fl: $*" >&2; [[ -t 2 ]] || notify-send -a "FL Studio" "fl" "$*" 2>/dev/null || true; exit 1; }
+
+# sbx [--ro SRC DST]... [--info] -- CMD...   run CMD inside the sandbox
+sbx() {
+  local extra=() info=()
+  while :; do
+    case "${1:-}" in
+      --ro) extra+=(--ro-bind "$2" "$3"); shift 3 ;;
+      --info) info=(--info-fd 3); shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  if (( ! SANDBOX )); then PATH="$WINE_BUILD/bin:$PATH" "$@"; return; fi
+  local args=(
+    --unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try
+    --hostname fl-sandbox --die-with-parent --new-session
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
+    --ro-bind /etc /etc --ro-bind /sys /sys --proc /proc --dev /dev
+    --dev-bind-try /dev/dri /dev/dri --dev-bind-try /dev/ntsync /dev/ntsync --dev-bind-try /dev/snd/seq /dev/snd/seq
+    --bind "$RUNDIR/tmp" /tmp
+    --tmpfs /run --dir "$RT" --chmod 0700 "$RT" --bind-try "$RT/pipewire-0" "$RT/pipewire-0"
+    --tmpfs "$HOME"
+    --ro-bind "$WINE_BUILD" "$WINE_BUILD"
+    --bind "$WINEPREFIX" "$WINEPREFIX"
+    --bind "$MUSIC" "$MUSIC"
+    --bind "$MUSIC" "$WINEPREFIX/drive_c/users/$USER/Documents"
+    --bind "$LIVE" "$LIVE"
+    --ro-bind-try "$LIBDIR" "$LIBDIR"
+    --clearenv --setenv HOME "$HOME" --setenv USER "$USER" --setenv LANG "${LANG:-C.UTF-8}"
+    --setenv PATH "$WINE_BUILD/bin:/usr/bin" --setenv XDG_RUNTIME_DIR "$RT"
+    --setenv WINEPREFIX "$WINEPREFIX" --setenv WINEDEBUG "$WINEDEBUG" --setenv WINEDLLOVERRIDES "$WINEDLLOVERRIDES"
+    --chdir "$WINEPREFIX"
+  )
+  if (( ONLINE )); then
+    args+=(--ro-bind-try /run/systemd/resolve /run/systemd/resolve)   # /etc/resolv.conf points there
+  else
+    args+=(--unshare-net)
+  fi
+  if [[ $DISPLAY_MODE == x11 ]]; then
+    local x="/tmp/.X11-unix/X${DISPLAY#:}"
+    args+=(--bind "$x" "$x" --setenv DISPLAY "$DISPLAY")
+    # Wine cuts a shape mask out of transparent layered windows (splash, drag labels); XWayland draws the cut-out
+    # black. This shim drops those masks: the windows' ARGB alpha already makes them see-through.
+    local shim="$LIBDIR/noshape.so"
+    [[ -f $shim ]] && args+=(--setenv LD_PRELOAD "$shim")
+  else
+    args+=(--bind "$RT/$WAYLAND_DISPLAY" "$RT/$WAYLAND_DISPLAY" --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY")
+  fi
+  if (( ${#info[@]} )); then
+    bwrap "${args[@]}" "${extra[@]}" "${info[@]}" -- "$@" 3>"$RUNDIR/info.json"
+  else
+    bwrap "${args[@]}" "${extra[@]}" -- "$@"
+  fi
+}
+
+# JOIN=(argv prefix) that runs a command inside the already-running FL sandbox (same wineserver), clean env
+join_argv() {
+  local pid
+  pid=$(jq -r '."child-pid" // empty' "$RUNDIR/info.json" 2>/dev/null || true)
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
+  JOIN=(nsenter -t "$pid" -U -m -p --preserve-credentials -r -w
+        env -i HOME="$HOME" USER="$USER" PATH="$WINE_BUILD/bin:/usr/bin" WINEPREFIX="$WINEPREFIX" WINEDEBUG=-all
+        XDG_RUNTIME_DIR="$RT" ${DISPLAY:+DISPLAY="$DISPLAY"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"})
+}
+sbx_join() { join_argv && "${JOIN[@]}" "$@"; }
+
+find_fl() {
+  [[ -n ${FL_EXE:-} ]] && { echo "$FL_EXE"; return; }   # testing hook
+  find "$WINEPREFIX/drive_c/Program Files/Image-Line" -maxdepth 3 -iname 'FL64.exe' 2>/dev/null | sort -V | tail -1
+}
+
+pw_setting() {
+  pw-metadata -n settings 0 "$1" 2>/dev/null | sed -n "s/.*key:'$1' value:'\([0-9]*\)'.*/\1/p" | head -1
+}
+
+studio_on() {
+  [[ -f $SAVED ]] || pw_setting clock.force-quantum >"$SAVED"   # a crashed run leaves the old value behind
+  pw-metadata -n settings 0 clock.force-quantum "$QUANTUM" >/dev/null
+  echo "fl: studio mode on, quantum $QUANTUM ($(awk "BEGIN{printf \"%.2f\", $QUANTUM/48}") ms @ 48 kHz)"
+}
+
+studio_off() {
+  local prev=0
+  [[ -f $SAVED ]] && prev=$(<"$SAVED")
+  pw-metadata -n settings 0 clock.force-quantum "${prev:-0}" >/dev/null || true
+  rm -f "$SAVED"
+  echo "fl: studio mode off, quantum restored (force-quantum=${prev:-0})"
+}
+
+# Logs every increase of a PipeWire node's ERR counter (an xrun) with a timestamp.
+xrun_sampler() {
+  pw-top -b 2>/dev/null | awk -v OFS='\t' '
+    /^S +ID/ { snap++; next }
+    {
+      id = $2; err = $9 + 0; name = ""
+      for (i = 10; i <= NF; i++) name = name (i > 10 ? " " : "") $i
+      prev = (id in last) ? last[id] : 0
+      if (snap > 1 && err > prev)
+        { print strftime("%H:%M:%S"), name, err - prev, "quant=" $3 " rate=" $4 " busy=" $6 " B/Q=" $8; fflush() }
+      last[id] = err
+    }' >>"$SESSION/xruns.log"
+}
+
+start_session() {
+  SESSION=$SESSIONS/$(date +%Y-%m-%d_%H-%M-%S)
+  mkdir -p "$SESSION"
+  ln -sfn "$SESSION" "$SESSIONS/latest"
+  START=$(date +%s)
+  jq -n --arg fl "$(basename "$(dirname "$1")")" --arg exe "$1" --arg wine "$("$WINE_BUILD/bin/wine" --version)" \
+        --arg quantum "$QUANTUM" --arg rate "$(pw_setting clock.rate)" --arg kernel "$(uname -r)" \
+        --arg pipewire "$(pipewire --version | tail -1)" --arg ntsync "$([[ -c /dev/ntsync ]] && echo yes || echo no)" \
+        --argjson sandbox "$SANDBOX" --argjson online "$ONLINE" --arg display "$DISPLAY_MODE" --arg started "$(date -Is)" \
+        '{fl:$fl, exe:$exe, wine:$wine, quantum:($quantum|tonumber), rate:$rate, kernel:$kernel, pipewire:$pipewire,
+          ntsync:$ntsync, sandbox:($sandbox==1), online:($online==1), display:$display, started:$started}' >"$SESSION/meta.json"
+  : >"$SESSION/marks.log"
+  : >"$LIVE/crash.txt"
+  xrun_sampler & SAMPLER=$!
+}
+
+finish_session() {
+  local code=$1
+  pkill -P "$SAMPLER" 2>/dev/null || true; kill "$SAMPLER" 2>/dev/null || true
+  journalctl -k --since "@$START" --no-pager -o short-precise 2>/dev/null \
+    | grep -iE 'snd|hda|audio|usb|xhci|amdgpu|drm|oom|segfault|wine|watchdog|hung' | grep -v 'UFW BLOCK' >"$SESSION/kernel.log" || true
+  [[ -s $LIVE/crash.txt ]] && mv "$LIVE/crash.txt" "$SESSION/crash.txt"
+  coredumpctl list --since "@$START" --no-pager 2>/dev/null | grep -iE 'wine|\.exe|preloader' >"$SESSION/coredumps.log" || true
+  local tmp; tmp=$(mktemp)
+  jq --argjson code "$code" --argjson dur "$(( $(date +%s) - START ))" '. + {exit_code:$code, duration_s:$dur}' \
+     "$SESSION/meta.json" >"$tmp" && mv "$tmp" "$SESSION/meta.json"
+  fl-report "$SESSION" >/dev/null || echo "fl: fl-report failed on $SESSION" >&2
+  local crashes xruns
+  crashes=$(jq '.crashes | length' "$SESSION/summary.json" 2>/dev/null || echo 0)
+  xruns=$(jq '.xrun_total' "$SESSION/summary.json" 2>/dev/null || echo 0)
+  if (( crashes > 0 )); then
+    local mod; mod=$(jq -r '.crashes[0].module' "$SESSION/summary.json")
+    notify-send -u critical "FL Studio crashed" "in $mod. Details: fl report" 2>/dev/null || true
+  fi
+  rm -f "$RUNDIR/info.json"
+  echo "fl: session saved: $SESSION (crashes: $crashes, xruns: $xruns). Run: fl report"
+  ls -1d "$SESSIONS"/20* 2>/dev/null | sort | head -n -$KEEP_SESSIONS | xargs -r rm -rf
+}
+
+cleanup_done=0
+cleanup() {
+  local code=${1:-$?}
+  (( cleanup_done )) && return; cleanup_done=1
+  finish_session "$code"
+  studio_off
+}
+
+# flags
+while :; do
+  case "${1:-}" in
+    -q) [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: fl -q FRAMES (32, 64, 128, 256...)"; QUANTUM=$2; shift 2 ;;
+    --online) ONLINE=1; shift ;;
+    --x11) DISPLAY_MODE=x11; shift ;;
+    --wayland) DISPLAY_MODE=wayland; shift ;;
+    --no-sandbox) SANDBOX=0; shift ;;
+    *) break ;;
+  esac
+done
+[[ $DISPLAY_MODE == x11 && -z ${DISPLAY:-} ]] && die "X11 mode needs \$DISPLAY (XWayland); try --wayland"
+[[ $DISPLAY_MODE == wayland && -z ${WAYLAND_DISPLAY:-} ]] && die "no \$WAYLAND_DISPLAY (drop --wayland)"
+
+case "${1:-}" in
+  setup)
+    [[ -x $WINE_BUILD/bin/wine ]] || die "no Wine build in $WINE_BUILD (see README: download a Kron4ek wow64 build)"
+    command -v fc-match >/dev/null || die "setup needs fontconfig (fc-match)"
+    if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then die "close FL first (or: fl kill)"; fi
+    mkdir -p "$WINEPREFIX"
+    echo "fl: creating/updating the Wine prefix $WINEPREFIX"
+    crash=$(printf '%s' "$LIVE/crash.txt" | tr / '\\')
+    WINEDEBUG=-all
+    sbx -- sh -c '
+      wineboot -u
+      wine reg add "HKCU\Software\Wine\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f
+      wine reg add "HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug" /v Auto /d 1 /f
+      wine reg add "HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug" /v Debugger \
+        /d "cmd.exe /c winedbg --auto %ld %ld >> \"Z:$1\" 2>&1" /f
+      for s in edgeupdate edgeupdatem; do
+        wine reg query "HKLM\System\CurrentControlSet\Services\\$s" >/dev/null 2>&1 &&
+          wine reg add "HKLM\System\CurrentControlSet\Services\\$s" /v Start /t REG_DWORD /d 4 /f
+      done
+      wineserver -w' sh "$crash" 2>&1 | grep -v -E 'fixme|^$' | tr -d '\r'
+    # FLEX's engine loads C:\windows\Fonts\Arialbd.ttf and Verdana.ttf itself and crashes ("plugin could not be
+    # opened") when they're missing; FL's font cache loads msgothic.ttc (sharp/flat signs, Japanese). Wine ships no
+    # Microsoft fonts; free look-alikes work (Liberation = Arial metrics, a CJK .ttc has the music symbols).
+    fonts=$WINEPREFIX/drive_c/windows/Fonts; mkdir -p "$fonts"
+    # exact matches first (fc-match follows local aliases), then whatever fontconfig picks for the first family
+    for spec in "arial.ttf|Liberation Sans:style=Regular;Arimo:style=Regular" \
+                "arialbd.ttf|Liberation Sans:style=Bold;Arimo:style=Bold" \
+                "verdana.ttf|DejaVu Sans:style=Book;Noto Sans:style=Regular;Liberation Sans:style=Regular" \
+                "verdanab.ttf|DejaVu Sans:style=Bold;Noto Sans:style=Bold;Liberation Sans:style=Bold" \
+                "msgothic.ttc|Noto Sans CJK JP:style=Regular;Source Han Sans JP:style=Regular;WenQuanYi Zen Hei:style=Regular"; do
+      dst=${spec%%|*}; IFS=';' read -ra pats <<<"${spec#*|}"
+      if [[ -e $fonts/$dst ]]; then echo "  font $dst: already there"; continue; fi
+      src=""
+      for pat in "${pats[@]}"; do src=$(fc-list -f '%{style[0]}|%{file}\n' "$pat" 2>/dev/null | awk -F'|' -v w="${pat##*=}" '$1 == w { print $2; exit }'); [[ -f $src ]] && break; done
+      [[ -f $src ]] || src=$(fc-match -f '%{file}' "${pats[0]}" 2>/dev/null || true)
+      if [[ -f $src ]]; then cp "$src" "$fonts/$dst"; echo "  font $dst <- $src"
+      else echo "fl: warning: no font found for $dst (install ttf-liberation, ttf-dejavu, noto-fonts-cjk)" >&2; fi
+    done
+    echo "fl: prefix ready. Next: fl install /path/to/flstudio_win64_*.exe"
+    exit ;;
+  windows|close-dialogs)
+    tool=$LIBDIR/$([[ $1 == windows ]] && echo wenum.exe || echo wclose.exe)
+    [[ -f $tool ]] || die "missing $tool (run ./install.sh from the repo)"
+    join_argv || die "FL isn't running"
+    "${JOIN[@]}" wine "$tool" 2>/dev/null | tr -d '\r'; exit ;;
+  install)
+    [[ -n ${2:-} && -f $2 ]] || die "usage: fl install /path/to/setup.exe"
+    src=$(realpath "$2")
+    sbx --ro "$(dirname "$src")" /installer -- sh -c 'wine "$1"; wineserver -w' sh "/installer/$(basename "$src")" \
+      2>&1 | tee -a "$STATE_DIR/install.log"
+    exit ;;
+  wine)
+    shift; sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
+  shell)
+    shift; (( $# )) || set -- bash; sbx -- "$@"; exit ;;
+  kill)
+    sbx_join wineserver -k 2>/dev/null || true; studio_off; exit ;;
+  stats)
+    exec pw-top ;;
+  mark)
+    shift
+    [[ -L $SESSIONS/latest ]] || die "no session recorded yet"
+    note="$*"
+    if [[ -z $note ]] && command -v fuzzel >/dev/null; then
+      note=$(fuzzel --dmenu --prompt-only "what went wrong? " </dev/null 2>/dev/null || true)
+    fi
+    echo "$(date +%H:%M:%S) ${note:-(mark)}" >>"$SESSIONS/latest/marks.log"
+    notify-send -t 1500 "FL: marked" "${note:-(mark)}" 2>/dev/null || true
+    exit ;;
+  hang)
+    [[ -L $SESSIONS/latest ]] || die "no session recorded yet"
+    PROC=${FL_PROC:-fl64.exe}   # testing hook
+    if (( SANDBOX )); then join_argv || die "FL isn't running"; run=("${JOIN[@]}")
+    else run=(env WINEDEBUG=-all PATH="$WINE_BUILD/bin:$PATH"); fi
+    pid=$("${run[@]}" winedbg --command "info proc" 2>/dev/null \
+          | awk -v proc="$PROC" 'tolower($0) ~ proc {gsub(/[^0-9a-f]/, "", $1); print $1; exit}') || true
+    [[ -n $pid ]] || die "FL64.exe isn't running"
+    out=$SESSIONS/latest/hang-$(date +%H-%M-%S).txt
+    echo "fl: dumping thread backtraces of FL (wine pid 0x$pid)..."
+    timeout 90 "${run[@]}" winedbg --command "bt all" "0x$pid" 2>&1 \
+      | awk -v proc="$PROC" '/^Backtracing for thread/ { keep = (tolower($0) ~ proc) } keep' >"$out" || true
+    echo "$(date +%H:%M:%S) (hang dump: $(basename "$out"), $(grep -c '^Backtracing' "$out") threads)" >>"$SESSIONS/latest/marks.log"
+    echo "fl: saved $out"
+    exit ;;
+  report)
+    d=${2:-$SESSIONS/latest}; [[ -d $d ]] || d=$SESSIONS/$2
+    [[ -d $d ]] || die "no such session: ${2:-latest}"
+    exec fl-report "$d" ;;
+  issues)
+    exec fl-report --issues ;;
+  sessions)
+    for d in $(ls -1d "$SESSIONS"/20* 2>/dev/null | sort -r); do
+      if [[ -f $d/summary.json ]]; then
+        jq -r --arg n "$(basename "$d")" '"\($n)  \(.meta.duration_s // "?")s  q=\(.meta.quantum)  crashes=\(.crashes|length)  xruns=\(.xrun_total)  marks=\(.marks|length)"' "$d/summary.json"
+      else echo "$(basename "$d")  (running or unfinished)"; fi
+    done; exit ;;
+  -h|--help)
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit ;;
+esac
+
+exe=$(find_fl)
+[[ -n $exe ]] || die "FL Studio isn't installed yet: fl install /path/to/flstudio_win64_*.exe"
+[[ -c /dev/ntsync ]] || echo "fl: warning: /dev/ntsync missing (sudo modprobe ntsync), Wine falls back to slower sync" >&2
+if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then
+  if pgrep -f 'FL64\.exe' >/dev/null; then
+    # Launched again (app launcher, double click): bring the running FL to the front instead.
+    addr=$(command -v hyprctl >/dev/null && hyprctl clients -j 2>/dev/null | jq -r '[.[] | select(.class == "fl64.exe" and (.title | test("^FL Studio")))][0].address // empty' || true)
+    if [[ -n $addr ]]; then
+      hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null 2>&1 || true
+      exit 0
+    fi
+    die "FL is already running (fl kill to stop it)"
+  fi
+  # FL64 is gone but its sandbox lingers (e.g. Microsoft's Edge/WebView2 updater): clear it.
+  echo "fl: clearing a leftover FL sandbox (FL itself had exited)" >&2
+  sbx_join wineserver -k 2>/dev/null || true
+  sleep 1
+fi
+
+studio_on
+start_session "$exe"
+trap 'cleanup $?' EXIT
+trap 'exit 130' INT TERM
+echo "fl: starting $(basename "$(dirname "$exe")") ($( ((SANDBOX)) && echo sandboxed || echo UNSANDBOXED ), network $( ((ONLINE)) && echo on || echo off ), $DISPLAY_MODE), recording to $SESSION"
+code=0
+# After FL exits, give Wine 15 s to wind down, then kill leftovers (the Edge updater never exits offline).
+sbx --info -- sh -c 'wine "$@"; rc=$?; timeout 15 wineserver -w || wineserver -k; exit $rc' sh "$exe" "$@" >>"$SESSION/wine.log" 2>&1 || code=$?
+exit "$code"

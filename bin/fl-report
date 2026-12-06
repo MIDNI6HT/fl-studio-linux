@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""fl-report: turn an `fl` session's raw logs into a summary, and group issues across sessions.
+
+  fl-report SESSION_DIR   write SESSION_DIR/summary.md + summary.json, print the summary
+  fl-report --issues      recurring problems across all sessions (crashes, Wine errors, plugins, xruns)
+"""
+import json, re, sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+STATE = Path.home() / ".local/state/fl"
+SESSIONS = STATE / "sessions"
+
+ERR_RE = re.compile(r"^[0-9a-f]{4}:(err|fixme|warn):([\w-]+):(\w+)\s*(.*)$")
+EXC_RE = re.compile(r"Unhandled exception: (.+?) in (\d+)-bit code \(0x([0-9a-f]+)\)")
+FRAME_RE = re.compile(r"^\s*=?>?\s*(\d+)\s+0x[0-9a-f]+\s+(?:(.+?)\s+)?in\s+(\S+)(?:\s+\((\+0x[0-9a-f]+)\))?", re.I)
+LOADDLL_RE = re.compile(r'trace:loaddll:.*Loaded L"(.+?)" at [0-9a-fA-F]+: (\w+)')
+SYS_DIRS = ("\\windows\\", "\\program files\\common files\\microsoft", "\\image-line\\shared\\")
+
+
+def norm(msg: str) -> str:
+    """Strip addresses, handles and numbers so equal errors group together."""
+    msg = re.sub(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}", "#", msg)
+    msg = re.sub(r"\b\d+\b", "N", msg)
+    return msg[:160]
+
+
+def is_plugin_dll(path: str) -> bool:
+    p = path.lower()
+    return p.endswith((".dll", ".vst3")) and not any(d in p for d in SYS_DIRS)
+
+
+def parse_session(d: Path) -> dict:
+    meta = json.loads((d / "meta.json").read_text()) if (d / "meta.json").exists() else {}
+    wine_log = (d / "wine.log").read_text(errors="replace").splitlines() if (d / "wine.log").exists() else []
+    if (d / "crash.txt").exists():  # winedbg --auto output (via the prefix's AeDebug key)
+        wine_log += (d / "crash.txt").read_text(errors="replace").splitlines()
+
+    errors = Counter()
+    crashes, loaded_plugins, last_loads = [], [], []
+    i = 0
+    while i < len(wine_log):
+        line = wine_log[i]
+        if m := LOADDLL_RE.search(line):
+            path, kind = m.groups()
+            last_loads = (last_loads + [path])[-8:]
+            if kind == "native" and is_plugin_dll(path) and path not in loaded_plugins:
+                loaded_plugins.append(path)
+        elif m := EXC_RE.search(line):
+            exc, bits, addr = m.groups()
+            frames, native = [], []
+            j = i + 1
+            while j < len(wine_log) and j < i + 400:
+                l = wine_log[j]
+                if EXC_RE.search(l):
+                    break
+                if mm := re.match(r"^PE\s+[0-9a-f]+-\s*[0-9a-f]+\s+\S+\s+(.+)$", l):
+                    native.append(mm.group(1).strip())
+                if fm := FRAME_RE.match(l):
+                    frames.append(f"{fm.group(3)}{fm.group(4) or ''}  {fm.group(2) or ''}".strip())
+                j += 1
+            module = re.sub(r"\+0x.*", "", frames[0].split()[0]) if frames else "?"
+            crashes.append({
+                "exception": exc, "bits": bits, "address": addr, "module": module,
+                "frames": frames[:12], "recent_dlls": last_loads[:], "native_modules": native,
+                "signature": f"{norm(exc)} @ {module}",
+            })
+            i = j - 1
+        elif m := ERR_RE.match(line):
+            cls, chan, func, msg = m.groups()
+            errors[f"{cls}:{chan}:{func} {norm(msg)}"] += 1
+        i += 1
+
+    xruns = []
+    if (d / "xruns.log").exists():
+        for l in (d / "xruns.log").read_text().splitlines():
+            parts = l.split("\t")
+            if len(parts) >= 4:
+                xruns.append({"time": parts[0], "node": parts[1], "delta": int(parts[2]), "detail": parts[3]})
+
+    hangs = []
+    for h in sorted(d.glob("hang-*.txt")):
+        threads, cur = [], None
+        for l in h.read_text(errors="replace").splitlines():
+            if l.startswith("Backtracing for thread"):
+                cur = {"thread": l.split()[3], "frames": []}; threads.append(cur)
+            elif cur is not None and (fm := FRAME_RE.match(l)):
+                cur["frames"].append(f"{fm.group(3)} {fm.group(2) or ''}".strip())
+        hangs.append({"file": h.name, "threads": threads})
+
+    def lines(name):
+        p = d / name
+        return [l for l in p.read_text(errors="replace").splitlines() if l.strip()] if p.exists() else []
+
+    return {
+        "session": d.name, "meta": meta, "crashes": crashes,
+        "errors": errors.most_common(25), "error_total": sum(errors.values()),
+        "plugins": loaded_plugins, "xruns": xruns, "xrun_total": sum(x["delta"] for x in xruns),
+        "hangs": hangs, "marks": lines("marks.log"), "kernel": lines("kernel.log"), "coredumps": lines("coredumps.log"),
+    }
+
+
+def render(s: dict) -> str:
+    m = s["meta"]
+    out = [f"# FL session {s['session']}", ""]
+    out.append(f"- FL: {m.get('fl', '?')} | Wine: {m.get('wine', '?')} | quantum {m.get('quantum', '?')} @ {m.get('rate', '?')} Hz")
+    out.append(f"- duration: {m.get('duration_s', '?')} s | exit code: {m.get('exit_code', '?')}")
+    out.append(f"- crashes: {len(s['crashes'])} | xruns: {s['xrun_total']} | wine errors: {s['error_total']} | marks: {len(s['marks'])}")
+    if s["crashes"]:
+        out += ["", "## Crashes"]
+        for c in s["crashes"]:
+            out += ["", f"**{c['exception']}** in `{c['module']}` ({c['bits']}-bit, 0x{c['address']})", "", "```"]
+            out += c["frames"] or ["(no backtrace)"]
+            if c.get("native_modules"):
+                out.append("Non-Wine modules in the process: " + ", ".join(c["native_modules"]))
+            out += ["```", "", "Last DLLs loaded before it: " + ", ".join(Path(p.replace('\\', '/')).name for p in c["recent_dlls"])]
+    WINE_FRAMES = {"ntdll", "kernelbase", "kernel32", "win32u", "user32", "ntdll.so", "win32u.so", "<wine-loader>", "libc.so.6"}
+    for h in s.get("hangs", []):
+        out += ["", f"## Hang dump {h['file']} ({len(h['threads'])} threads)"]
+        for t in h["threads"]:
+            app = [f for f in t["frames"] if f.split()[0] not in WINE_FRAMES]
+            where = " <- ".join(f.split()[0] for f in (app or t["frames"])[:4])
+            out.append(f"- thread {t['thread']}: {where}")
+    if s["marks"]:
+        out += ["", "## Your marks"] + [f"- {l}" for l in s["marks"]]
+    if s["xruns"]:
+        out += ["", "## Xruns (audio dropouts)"]
+        out += [f"- {x['time']}  +{x['delta']}  {x['node']}  {x['detail']}" for x in s["xruns"][:30]]
+    if s["errors"]:
+        out += ["", "## Wine errors (grouped)"] + [f"- {n}×  `{e}`" for e, n in s["errors"][:15]]
+    if s["plugins"]:
+        out += ["", "## Plugin DLLs loaded"] + [f"- {p}" for p in s["plugins"]]
+    if s["kernel"]:
+        out += ["", "## Kernel (audio/GPU/USB/OOM)"] + [f"    {l}" for l in s["kernel"][-20:]]
+    if s["coredumps"]:
+        out += ["", "## Coredumps"] + [f"    {l}" for l in s["coredumps"]]
+    return "\n".join(out) + "\n"
+
+
+def issues() -> str:
+    crash_sig = defaultdict(list)
+    err_sig, err_sessions = Counter(), Counter()
+    plugin_crash = Counter()
+    xr = defaultdict(lambda: [0, 0])  # quantum -> [sessions, xruns]
+    n = 0
+    for f in sorted(SESSIONS.glob("20*/summary.json")):
+        s = json.loads(f.read_text())
+        n += 1
+        for c in s["crashes"]:
+            crash_sig[c["signature"]].append(s["session"])
+            for p in c["recent_dlls"]:
+                if is_plugin_dll(p):
+                    plugin_crash[Path(p.replace("\\", "/")).name] += 1
+        for e, cnt in s["errors"]:
+            err_sig[e] += cnt
+            err_sessions[e] += 1
+        q = s["meta"].get("quantum", "?")
+        xr[q][0] += 1
+        xr[q][1] += s["xrun_total"]
+    out = [f"# FL issues across {n} sessions", ""]
+    out.append("## Crashes (by exception + faulting module)")
+    for sig, ss in sorted(crash_sig.items(), key=lambda kv: -len(kv[1])):
+        out.append(f"- {len(ss)}×  {sig}   (last: {ss[-1]})")
+    if not crash_sig:
+        out.append("- none")
+    if plugin_crash:
+        out += ["", "## Plugins loaded right before crashes"] + [f"- {n}×  {p}" for p, n in plugin_crash.most_common(10)]
+    out += ["", "## Xruns by buffer size"] + [f"- quantum {q}: {v[1]} xruns over {v[0]} sessions" for q, v in sorted(xr.items(), key=lambda kv: str(kv[0]))]
+    out += ["", "## Most common Wine errors (sessions × total)"]
+    out += [f"- {err_sessions[e]} sess, {cnt}×  `{e}`" for e, cnt in err_sig.most_common(20)]
+    return "\n".join(out) + "\n"
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip()); return
+    if sys.argv[1] == "--issues":
+        print(issues(), end=""); return
+    d = Path(sys.argv[1]).resolve()
+    s = parse_session(d)
+    (d / "summary.json").write_text(json.dumps(s, indent=1))
+    md = render(s)
+    (d / "summary.md").write_text(md)
+    print(md, end="")
+
+
+if __name__ == "__main__":
+    main()

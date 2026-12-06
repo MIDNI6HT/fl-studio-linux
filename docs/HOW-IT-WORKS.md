@@ -1,0 +1,140 @@
+# How each fix works
+
+Notes from getting FL Studio 2026 (26.1.7) to run cleanly under Wine 11.23 (Kron4ek staging wow64) on Hyprland 0.56
+through XWayland. Each section: what you see, how it was found, why the fix works. Useful if you're debugging a
+similar Wine app (any Delphi app behaves much like FL).
+
+Debugging tools used throughout:
+- `fl windows` (`tools/wenum.c`): every top-level window as Wine sees it: class, title, visible, enabled, owner,
+  style, rect, plus children. Compare its rects with `hyprctl clients -j` to spot position mismatches.
+- `FL_WINEDEBUG='fixme-all,+loaddll,+seh' fl`: DLL loads and every exception (code, address as `module+offset`,
+  registers) in the session's `wine.log`.
+- XTEST via python-xlib to click and drag inside XWayland windows without moving the real cursor.
+
+## Clicks land ~50 px below the cursor
+
+**Symptom:** you have to hover about 40-50 px above a browser entry or button to hit it. The offset equals the height
+of the bar plus the gap.
+
+**Found:** `fl windows` said the main form `TFruityLoopsMainForm` was at `rect=0,0 1366x768`. Hyprland had it tiled
+at `(6,51) 1354x711`.
+
+**Why:** FL's main window is borderless and screen-sized, so Wine's X11 driver asks the WM for fullscreen
+(`_NET_WM_STATE_FULLSCREEN`). We suppress that so the window tiles under the bar. Until the WM confirms the
+fullscreen request, Wine ignores the ConfigureNotify events that report the new position, so its idea of the window
+origin stays at (0,0). Every pointer coordinate is then translated from the wrong origin.
+
+**Fix:** Hyprland's split fullscreen state: `fullscreen_state({ internal = 0, client = 2 })`. The client is told it
+is fullscreen, so Wine is satisfied, while Hyprland keeps the window tiled. The hook in `fl-studio.lua` applies it 50
+and 500 ms after the main window maps. Wine's rect immediately became `6,51 1354x711`.
+
+## Black boxes behind drag labels and the splash
+
+**Symptom:** dragging a sample shows the tilted sample-name label inside a black rectangle. The FL logo at launch has
+a black box around it.
+
+**Found:**
+- **Layered window test:** a 20-line Win32 test (`UpdateLayeredWindow` with per-pixel alpha, top half alpha 0,
+  bottom half opaque) showed the same black.
+- **Native X11 test:** a plain X11 ARGB window with the same pixels was transparent. So XWayland and the compositor
+  handle alpha fine.
+- **Reading back from X:** the Wine window was depth 32 with an ARGB visual, and its pixels really had alpha 0
+  (read back with `XGetImage`). But it also had a **bounding shape** (`XShapeGetRectangles`) cutting out the
+  transparent half.
+- **Wine source:** `win32u/dce.c:set_surface_shape()` always builds a 1-bit mask from the pixels whose alpha is 0
+  (`shape_from_alpha_mask`), and winex11 applies it with `XShapeCombineMask(ShapeBounding)`. The old
+  `HKCU\Software\Wine\X11 Driver\ShapeLayeredWindows` option is still read in `x11drv_main.c` but no longer used
+  anywhere.
+
+**Why:** XWayland's rootless mode has no way to pass an X shape on to the Wayland compositor. The area outside the
+shape ends up drawn as black, even though the pixels underneath are transparent.
+
+**Fix:** `shim/noshape.c`, loaded with `LD_PRELOAD`. `winex11.so` links `libXext.so.6` directly, so the preload
+wins. The shim intercepts `XShapeCombineMask`: for a bounding mask on a **depth-32** window it clears the shape
+instead. Region-shaped windows (`XShapeCombineRectangles`), input shapes and normal windows are untouched. The
+window's alpha channel then makes it see-through. Some flicker remains while dragging (each label move is a full
+redraw through XWayland).
+
+## FLEX: "1 plugin(s) could not be opened"
+
+**Symptom:** a project with FLEX opens with "Problems loading the project". The list in that dialog is blank, so it
+doesn't even say which plugin.
+
+**Found:**
+- **Which plugin:** the project's channel names (FLP text events) showed "808 Astronomic", a FLEX preset from the
+  `Core 808s.flex2pack` pack.
+- **The crash:** `+seh` showed `EXCEPTION_ACCESS_VIOLATION` reading address `0x10` at `engine_x64.dll+0x1d6612`, right
+  after `FLEX_x64.dll` and `engine_x64.dll` loaded (`EngineV2_x64.dll` never loaded).
+- **Disassembly of the faulting function:** it takes a size of 10.0, multiplies it by 64 (FreeType 26.6 fixed
+  point), uses 96 dpi, and passes load flags `0x2` / `0x40020` (`FT_LOAD_NO_HINTING`, `FORCE_AUTOHINT|TARGET_LCD_V`).
+  That is FreeType character-size setup. The object it reads (a font face) was NULL.
+- **Which font:** `strings engine_x64.dll` lists `Arialbd.ttf` and `Verdana.ttf`, and the prefix's
+  `C:\windows\Fonts` was empty. Wine renders text with its own fonts, but FLEX opens these files itself.
+
+**Fix:** put metric-compatible free fonts under those file names: Liberation Sans as `arial.ttf`/`arialbd.ttf`, DejaVu
+Sans or Noto Sans as `verdana.ttf`/`verdanab.ttf`. `fl setup` does it. Afterwards FLEX loads both engines.
+
+Same pattern: FL's `QuickFontCache_x64.dll` loads `msgothic.ttc` by name, which is used for sharp/flat signs and
+Japanese text. A free CJK `.ttc` such as Noto Sans CJK has those glyphs. (Torbuntu's guide spotted the msgothic
+need first.)
+
+## "The driver was not enabled" + MIDI settings opening at launch
+
+FL lists PipeWire's ALSA-sequencer clients as MIDI inputs, and "Auto accept detected controller" enables them.
+`PipeWire-System - input` and `PipeWire-RT-Event - input` are PipeWire's own bookkeeping ports and can't be opened, so
+FL shows **FAIL** next to them, the error dialog, and the MIDI settings page.
+
+**Fix:** disable those two (the `Enabled` value under `HKCU\Software\Image-Line\FL Studio 26\Devices\MIDI input\<name>`).
+FL rewrites its settings on exit, so change the registry only while FL is closed. Real controllers you plug in later
+are still auto-enabled.
+
+## The blank window that steals keyboard input
+
+Delphi apps own a hidden `TApplication` window, which is visible but 0x0 on Windows. Wine maps it as a real window
+(800x800 at `566,-32` here, untitled). Delphi also keeps activating it, and with `focus_on_activate` Hyprland would
+hand it your keystrokes.
+
+**Fix:** it always exists before the main window does, and so does the carrot splash, which closes on its own. FL's
+menus, also untitled, only appear later. So when the main window maps, the hook moves every untitled window of that
+process to `special:fl-hidden` and tags it. The tag carries `no_focus` and `focus_on_activate = false`.
+
+## Drag and drop / X buttons not reacting
+
+FL's hints, drag images and menus are untitled override-redirect or popup windows. When one of them took focus, Wine
+cancelled the drag in progress, and the click on a close button went to the hint that had just popped up under the
+cursor.
+
+**Fix:** untitled `fl64.exe` windows get `no_focus` and `no_initial_focus`. Omarchy has a similar default for
+class-less XWayland popups, but FL's popups carry a class, so it missed them.
+
+## Native Wayland driver (`fl --wayland`)
+
+Wine 11's winewayland works for basic use, but with FL:
+- the `TApplication` window was mapped as a blank 640x400 box;
+- a modal "Error" `TMsgForm` lost its surface about 30 ms after mapping. FL stayed disabled with nothing visible to
+  click. `fl close-dialogs` (WM_CLOSE to visible `TMsgForm`s) gets you out.
+
+X11 mode (XWayland) is the default for now.
+
+## Installer hangs / Wine never exits
+
+The FL installer pulls in Microsoft Edge WebView2. Its updater (`MicrosoftEdgeUpdate.exe`, services `edgeupdate` and
+`edgeupdatem`) keeps running forever when there's no network, which keeps `wineserver -w` waiting.
+
+**Fix:**
+- `fl setup` sets both services to `Start=4` (disabled).
+- After FL exits, `fl` waits 15 s for Wine to wind down, then runs `wineserver -k`.
+- `fl kill` stops everything.
+
+## Sandbox notes
+
+- Everything Wine runs goes through `sbx()` in `bin/fl` (bubblewrap).
+- **Wine server:** the sandbox's `/tmp` is a private directory under `$XDG_RUNTIME_DIR/fl`. That's where the
+  wineserver socket lives, so other commands run in the same Wine session (`fl hang`, `fl kill`, `fl windows`) join
+  the running sandbox with `nsenter`. The target is `child-pid` from bwrap's `--info-fd`.
+- **seccomp with WoW64:** if you add a seccomp filter around Wine, add `SCMP_ARCH_X86` as well as x86_64. Wine WoW64
+  runs 32-bit code with 32-bit syscalls, and libseccomp's default bad-arch action kills the process. Symptom: every
+  32-bit `.exe` fails ("Application could not be started") and `syswow64` stays empty.
+- **Crash backtraces:** GUI apps have no console, so `winedbg --auto` output would be lost. The prefix's AeDebug
+  debugger is set to `cmd.exe /c winedbg --auto %ld %ld >> "Z:\...\crash.txt"`, with `ShowCrashDialog=0`, so crashes
+  land in the session folder.
