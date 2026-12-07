@@ -19,7 +19,7 @@
 #   fl stats               live PipeWire view (quantum, DSP load, ERR = xruns)
 #   fl kill                kill everything in the prefix and restore audio settings
 #
-# FLAGS (before the command): -q FRAMES  buffer size (default 128 = 2.7 ms @ 48 kHz)
+# FLAGS (before the command): -q FRAMES  buffer size (default 128 = 2.7 ms @ 48 kHz; FL_QUANTUM=0 leaves it alone)
 #                              --online   allow network (sign-in, updates, plugin activation); off by default
 #                              --wayland  native Wayland instead of XWayland (Wine 11's driver still drops FL dialogs)
 #                              --x11      XWayland (the default)
@@ -51,7 +51,9 @@ SESSIONS=$STATE_DIR/sessions
 LIBDIR=${FL_LIBDIR:-$HOME/.local/lib/fl}   # noshape.so, wenum.exe, wclose.exe (mounted read-only in the sandbox)
 LIVE=$STATE_DIR/live                 # mounted into the sandbox; the prefix's AeDebug writes crash.txt here
 RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-RUNDIR=$RT/fl                        # sandbox /tmp (wineserver socket lives there) + info about the running sandbox
+# sandbox /tmp (wineserver socket lives there) + info about the running sandbox; one per prefix, so a second
+# prefix (FL_PREFIX=..., e.g. a trial install) runs beside the main one
+if [[ $WINEPREFIX == "$HOME/.local/share/wineprefixes/fl-studio" ]]; then RUNDIR=$RT/fl; else RUNDIR=$RT/fl-$(basename "$WINEPREFIX"); fi
 SAVED=$STATE_DIR/saved-force-quantum
 KEEP_SESSIONS=60
 SANDBOX=1 ONLINE=0 REGTRACE=0 DISPLAY_MODE=x11   # Wine's Wayland driver loses FL dialogs (2026-12); X11 is the default
@@ -178,12 +180,14 @@ pw_setting() {
 }
 
 studio_on() {
+  (( QUANTUM > 0 )) || { echo "fl: studio mode off (FL_QUANTUM=0), PipeWire quantum untouched"; return 0; }
   [[ -f $SAVED ]] || pw_setting clock.force-quantum >"$SAVED"   # a crashed run leaves the old value behind
   pw-metadata -n settings 0 clock.force-quantum "$QUANTUM" >/dev/null
   echo "fl: studio mode on, quantum $QUANTUM ($(awk "BEGIN{printf \"%.2f\", $QUANTUM/48}") ms @ 48 kHz)"
 }
 
 studio_off() {
+  (( QUANTUM > 0 )) || return 0
   local prev=0
   [[ -f $SAVED ]] && prev=$(<"$SAVED")
   pw-metadata -n settings 0 clock.force-quantum "${prev:-0}" >/dev/null || true
