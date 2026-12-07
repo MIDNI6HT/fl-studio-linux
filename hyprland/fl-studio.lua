@@ -16,14 +16,28 @@
 --   * dialogs / plugin windows opening with their title bar under the bar: pushed down just below it.
 
 local FL = "^fl64\\.exe$"
+local MAIN_TITLE = "^(.+ - )?FL Studio( \\d+)?$"
 
 local function rule(match, rules)
   rules.match = type(match) == "string" and { class = match } or match
   hl.window_rule(rules)
 end
 
--- Default for any FL window: floating, at FL's own position (no centering: menus belong at the cursor).
-rule(FL, { float = true })
+-- The main window: "FL Studio 2026" ("FL Studio 2025", "FL Studio 21"...), or "song.flp - FL Studio 2026" when FL
+-- starts with a project (fl song.flp).
+-- Wine gives it a fixed size (min = max size hints: it has no resizable frame), and Hyprland floats fixed-size
+-- windows when it lays them out again (moving to a dwindle workspace...): no_max_size lets it stay tiled.
+rule({ class = FL, initial_title = MAIN_TITLE }, {
+  float = false,
+  tile = true,
+  no_max_size = true,
+  suppress_event = "fullscreen maximize",
+})
+
+-- Default for any other FL window: floating, at FL's own position (no centering: menus belong at the cursor).
+-- It must not match the main window: Hyprland re-applies rules (moving to another workspace, a reload), and a
+-- `float = false` elsewhere doesn't win over this, so a main window it matched came back floating every time.
+rule({ class = FL, title = "negative:" .. MAIN_TITLE }, { float = true })
 
 -- Untitled windows are FL's menus, hints and drag images: plain popups that must never take focus.
 rule({ class = FL, title = "^$" }, {
@@ -37,23 +51,35 @@ rule({ class = FL, title = "^$" }, {
   no_anim = true,
 })
 
--- The main window ("FL Studio 2026", "FL Studio 2025", "FL Studio 21"...; the title later gains the project name).
-rule({ class = FL, initial_title = "^FL Studio( \\d+)?$" }, {
-  float = false,
-  tile = true,
-  suppress_event = "fullscreen maximize",
-})
-
 -- The parked TApplication window must never take focus (Delphi keeps activating it).
 rule({ tag = "fl-appwindow" }, { no_focus = true, focus_on_activate = false })
 
 hl.on("window.open", function(w)
-  if not w or w.class ~= "fl64.exe" or not (w.title or ""):match("^FL Studio") then return end
+  if not w or w.class ~= "fl64.exe" or not (w.title or ""):match("FL Studio[%d ]*$") then return end
   -- Tiled fullscreen: tell Wine "you are fullscreen" so it stops ignoring the tile's position (click offset fix).
-  for _, ms in ipairs({ 50, 500 }) do
+  -- Tile it here too: the tile rule above doesn't stick (the window was seen floating with that rule matched, its
+  -- initial title "FL Studio 2026"), and a floating main window gets Wine's position wrong (clicks, focus).
+  for _, ms in ipairs({ 50, 500, 1500 }) do
     hl.timer(function()
+      for _, o in ipairs(hl.get_windows()) do
+        if o.address == w.address and o.floating then
+          hl.dispatch(hl.dsp.window.float({ action = "toggle", window = "address:" .. w.address }))
+        end
+      end
       hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = "address:" .. w.address }))
     end, { timeout = ms, type = "oneshot" })
+  end
+  -- FL's first window is its untitled TApplication; a launcher that places an app's first window on some
+  -- workspace (an exec rule, a placement script) never sees the main window, which opens later on whatever
+  -- workspace is active. Put the main window where the first one went.
+  for _, o in ipairs(hl.get_windows()) do
+    if o.class == "fl64.exe" and o.pid == w.pid and o.address ~= w.address and (o.title or ""):match("^%s*$")
+        and o.workspace and w.workspace and not tostring(o.workspace.name):match("^special")
+        and o.workspace.id ~= w.workspace.id then
+      hl.dispatch(hl.dsp.window.move({ workspace = tostring(o.workspace.name), follow = false,
+                                       window = "address:" .. w.address }))
+      break
+    end
   end
   -- TApplication (and the splash) exist before the main window; menus only come later. So when the main window
   -- opens, park every untitled window that FL process already has. To look at it:
@@ -64,6 +90,15 @@ hl.on("window.open", function(w)
       hl.dispatch(hl.dsp.window.move({ workspace = "special:fl-hidden", follow = false, window = "address:" .. o.address }))
     end
   end
+end)
+
+-- Moving the main window to another workspace can drop its client fullscreen state (seen with Hyprland 0.56):
+-- set it again, or Wine's idea of the position goes stale (clicks land offset).
+hl.on("window.move_to_workspace", function(w)
+  if not w or w.class ~= "fl64.exe" or not (w.title or ""):match("FL Studio[%d ]*$") then return end
+  hl.timer(function()
+    hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = "address:" .. w.address }))
+  end, { timeout = 100, type = "oneshot" })
 end)
 
 -- Floating FL windows (dialogs, settings, detached plugins) are placed by FL, often with their title bar under the
