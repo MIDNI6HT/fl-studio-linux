@@ -59,6 +59,14 @@ mkdir -p "$SESSIONS" "$LIVE" "$MUSIC" "$RUNDIR/tmp"
 
 die() { echo "fl: $*" >&2; [[ -t 2 ]] || notify-send -a "FL Studio" "fl" "$*" 2>/dev/null || true; exit 1; }
 
+# KDE (KWin) and GNOME (Mutter) start XWayland with -auth: X clients must present the $XAUTHORITY cookie, or Wine
+# gets "Authorization required" and falls back to nodrv ("no driver could be loaded"). Only on those desktops is the
+# cookie passed into the sandbox; elsewhere (Hyprland, Sway: no cookie) nothing changes. Read only so sandbox is safe.
+XAUTH=
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+  *:KDE:*|*:GNOME:*) [[ -n ${XAUTHORITY:-} && -f $XAUTHORITY ]] && XAUTH=$XAUTHORITY ;;
+esac
+
 # sbx [--ro SRC DST]... [--info] -- CMD...   run CMD inside the sandbox
 sbx() {
   local extra=() info=()
@@ -99,6 +107,7 @@ sbx() {
   if [[ $DISPLAY_MODE == x11 ]]; then
     local x="/tmp/.X11-unix/X${DISPLAY#:}"
     args+=(--bind "$x" "$x" --setenv DISPLAY "$DISPLAY")
+    [[ -n $XAUTH ]] && args+=(--ro-bind "$XAUTH" "$XAUTH" --setenv XAUTHORITY "$XAUTH")   # KDE/GNOME, see XAUTH
     # Wine cuts a shape mask out of transparent layered windows (splash, drag labels); XWayland draws the cut-out
     # black. This shim drops those masks: the windows' ARGB alpha already makes them see-through. It also refuses
     # XShmAttach: a shared-memory id from this IPC namespace can name a different segment on the host.
@@ -121,7 +130,7 @@ join_argv() {
   [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
   JOIN=(nsenter -t "$pid" -U -m -p --preserve-credentials -r -w
         env -i HOME="$HOME" USER="$USER" PATH="$WINE_BUILD/bin:/usr/bin" WINEPREFIX="$WINEPREFIX" WINEDEBUG=-all
-        XDG_RUNTIME_DIR="$RT" ${DISPLAY:+DISPLAY="$DISPLAY"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"})
+        XDG_RUNTIME_DIR="$RT" ${DISPLAY:+DISPLAY="$DISPLAY"} ${XAUTH:+XAUTHORITY="$XAUTH"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"})
 }
 sbx_join() { join_argv && "${JOIN[@]}" "$@"; }
 
