@@ -184,6 +184,42 @@ automatically, which no plugin needs: `Run`/`RunOnce`, `Winlogon`, Image File Ex
 (`InprocServer32`), file-type commands and deletions for review. In the sandbox those keys couldn't reach your
 Linux session anyway, but they would run inside every Wine process in the prefix.
 
+## `fl setup` hangs, then "could not load kernel32.dll" (MIT-SHM in the sandbox)
+
+**Symptom:** on CachyOS (kernel 7.3, Hyprland 0.57) the first `fl setup` sat for about ten minutes and printed:
+
+```
+X Error of failed request:  BadValue (integer parameter out of range for operation)
+  Major opcode of failed request:  130 (MIT-SHM)
+  Minor opcode of failed request:  3 (X_ShmPutImage)
+wine: could not load kernel32.dll, status c0000135
+```
+
+The prefix was left with two files in `system32`.
+
+**Found:**
+- **Who died:** that X error text comes from Xlib's default error handler, which exits the process. No `wineboot.exe`
+  was left running, only `services.exe` and `winedevice.exe`: it died while drawing its "updating the prefix"
+  window, so the prefix was never filled in. Each later `wine` command waited minutes for a boot that wasn't
+  coming, then failed on the missing `kernel32.dll`.
+- **Which segment:** `ipcs -m` on the host listed a single SysV shared-memory segment: id 0, 1024 bytes, mode 666,
+  created by `ananicy-cpp` (`ipcs -m -p`). Its last-attach pid was Xwayland, and its attach time (`ipcs -m -t`) was
+  the second `fl setup` went wrong.
+- **Ids in the sandbox:** `bwrap --unshare-ipc` gives the sandbox a new SysV IPC namespace, and the first segment
+  created in a new namespace gets id 0 (`bwrap --unshare-user --unshare-ipc ... ipcmk -M 4096` prints
+  `Shared memory id: 0`).
+
+**Why:** MIT-SHM hands the X server a shared-memory *id*, and the server attaches it in its own IPC namespace. An id
+made in the sandbox normally doesn't exist on the host: `XShmAttach` fails and Wine falls back to `XPutImage`. But
+when the host has a segment with the same id that the X server is allowed to attach, the attach succeeds on the
+wrong memory. Here that memory was too small for the image, so the first `XShmPutImage` was rejected with
+`BadValue`. A large enough segment would give no error at all, only another program's memory drawn as pixels.
+
+**Fix:** the shim also defines `XShmAttach` and returns failure, so Wine never uses MIT-SHM in the sandbox, whatever
+segments the host has. `fl --no-sandbox` doesn't load the shim and shares the host's IPC namespace, so shared memory
+keeps working there. With the shim rebuilt, `fl setup` on a fresh prefix finished in about 30 seconds and the host
+segment's attach time no longer moved.
+
 ## Sandbox notes
 
 - Everything Wine runs goes through `sbx()` in `bin/fl` (bubblewrap).
