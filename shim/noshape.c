@@ -7,6 +7,19 @@
 #include <dlfcn.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/shape.h>
+#include <X11/extensions/XShm.h>
+
+/* The fl sandbox has its own SysV IPC namespace (bwrap --unshare-ipc), so a shared-memory id Wine creates in it
+ * means nothing to the X server. Normally the server can't find the id, XShmAttach fails and Wine falls back to
+ * XPutImage. But ids restart at 0 inside the sandbox: when the host already has a segment 0 the server may attach
+ * (CachyOS: ananicy-cpp's, 1 KB, mode 666), the attach "succeeds" on the wrong segment and the first
+ * XShmPutImage dies with BadValue, which kills the Wine process (wineboot on the first run, leaving a prefix
+ * where every later command says "could not load kernel32.dll"). Refuse the attach so Wine always falls back. */
+Bool XShmAttach(Display *dpy, XShmSegmentInfo *shminfo)
+{
+    (void)dpy; (void)shminfo;
+    return False;
+}
 
 void XShapeCombineMask(Display *dpy, Window w, int kind, int x, int y, Pixmap src, int op)
 {

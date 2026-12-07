@@ -1,4 +1,5 @@
-# Builds noshape.so, the LD_PRELOAD shim that fixes black boxes behind FL Studio's transparent windows on XWayland.
+# Builds noshape.so, the LD_PRELOAD shim that fixes black boxes behind FL Studio's transparent windows on XWayland
+# and keeps Wine off X shared memory (MIT-SHM) inside the sandbox.
 CFLAGS ?= -O2 -Wall
 PREFIX ?= $(HOME)/.local/lib/fl
 

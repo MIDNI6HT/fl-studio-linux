@@ -78,6 +78,7 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | **Menus open in the middle of the screen** | a "center floating windows" rule | don't center `fl64.exe` windows (FL positions its popups itself) |
 | Dialog or plugin window **title bar hidden under the bar**, can't reach its X | FL places it at y=0 | rules push floating FL windows below the bar |
 | **Sharps/flats (♯ ♭) missing** in note names | FL's font cache loads `msgothic.ttc` by file name | `fl setup` copies a free CJK `.ttc` (Noto Sans CJK) under that name. Don't download Microsoft's msgothic from random repos |
+| **`fl setup` hangs for minutes**, then `wine: could not load kernel32.dll, status c0000135`; the output has `X Error of failed request: BadValue` ... `130 (MIT-SHM)` ... `X_ShmPutImage` (seen on CachyOS) | The sandbox has its own SysV IPC namespace, where shared-memory ids start again at 0. When the host has a segment with the same id that the X server may attach (CachyOS: `ananicy-cpp` keeps a world-readable one, see `ipcs -m`), XWayland attaches that one instead of Wine's, and Wine's first draw kills `wineboot` halfway through creating the prefix | `noshape.so` makes Wine skip X shared memory (`./install.sh` builds it). If `fl setup` already failed this way, delete that half-made prefix (`~/.local/share/wineprefixes/fl-studio`, nothing is installed in it yet) and run `fl setup` again |
 | **Installer hangs at the end** / Wine processes never exit | Microsoft Edge WebView2 / EdgeUpdate keeps running (forever when offline) | `fl` kills leftovers 15 s after FL exits; `fl setup` disables the `edgeupdate` services; `fl kill` stops everything |
 | **App launcher does nothing** when FL is already running | second instance | `fl` focuses the running window instead (Hyprland) |
 | Error dialogs are **invisible** but FL won't take clicks (native Wayland driver) | winewayland drops some modal dialog surfaces | use the default X11 mode; `fl close-dialogs` closes stuck message boxes |
@@ -269,7 +270,7 @@ Wine's `Z:` drive shows the sandbox, not your real `/`. Known gaps:
 bin/fl                     launcher (setup, install, sandbox, studio mode, session recorder, debugging commands)
 bin/fl-report              turns a session's logs into summary.md/json, groups recurring issues
 bin/fl-reg                 registry tools behind fl reg / --regtrace / install diff (analyze, find, export, diff, check)
-shim/noshape.c             LD_PRELOAD shim: no X shape masks on ARGB windows (black-box fix)
+shim/noshape.c             LD_PRELOAD shim: no X shape masks on ARGB windows (black-box fix), no MIT-SHM in the sandbox
 hyprland/fl-studio.lua     Hyprland window rules + hooks (tiling, click offset, hidden window, focus, below-bar)
 tools/wenum.c, wclose.c    tiny Win32 tools behind `fl windows` / `fl close-dialogs` (build: tools/build.sh)
 tools/extract-icon.py      FL's icon from your own FL64.exe into the icon theme (not redistributed here)

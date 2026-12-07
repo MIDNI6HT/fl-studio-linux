@@ -100,7 +100,8 @@ sbx() {
     local x="/tmp/.X11-unix/X${DISPLAY#:}"
     args+=(--bind "$x" "$x" --setenv DISPLAY "$DISPLAY")
     # Wine cuts a shape mask out of transparent layered windows (splash, drag labels); XWayland draws the cut-out
-    # black. This shim drops those masks: the windows' ARGB alpha already makes them see-through.
+    # black. This shim drops those masks: the windows' ARGB alpha already makes them see-through. It also refuses
+    # XShmAttach: a shared-memory id from this IPC namespace can name a different segment on the host.
     local shim="$LIBDIR/noshape.so"
     [[ -f $shim ]] && args+=(--setenv LD_PRELOAD "$shim")
   else
