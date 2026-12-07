@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build wenum.exe and wclose.exe: tiny freestanding Win32 tools (no mingw needed, just clang + lld/binutils).
+# Build wenum.exe, wclose.exe and fbclick.exe: tiny freestanding Win32 tools (no mingw needed, just clang + binutils).
 #   wenum.exe   lists every top-level window Wine knows (class, title, visible, enabled, owner, style, rect) + children
 #   wclose.exe  sends WM_CLOSE to visible Delphi message boxes (TMsgForm), e.g. an invisible modal dialog
+#   fbclick.exe clicks a point of a window without the pointer or focus (fl scan-plugins: the Plugin Manager)
 # Needs: clang, llvm-dlltool (llvm), ld with i386pep support (GNU binutils).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,8 +14,10 @@ build() { local name=$1; shift
         -mno-stack-arg-probe -fno-builtin "$name.c" -o "$tmp/$name.o"
   ld -m i386pep --subsystem console -e mainCRTStartup -o "$name.exe" "$tmp/$name.o" "$@"
   echo "built tools/$name.exe"; }
-imp kernel32 GetStdHandle WriteFile ExitProcess
+imp kernel32 GetStdHandle WriteFile ExitProcess Sleep GetCommandLineA
 imp user32 EnumWindows EnumChildWindows GetClassNameA GetWindowTextA IsWindowVisible IsWindowEnabled GetWindow \
-    GetWindowLongA GetWindowRect GetWindowThreadProcessId wsprintfA PostMessageA
+    GetWindowLongA GetWindowRect GetWindowThreadProcessId wsprintfA PostMessageA SendMessageA ScreenToClient \
+    ChildWindowFromPointEx MapWindowPoints
 build wenum "$tmp/kernel32.lib" "$tmp/user32.lib"
 build wclose "$tmp/kernel32.lib" "$tmp/user32.lib"
+build fbclick "$tmp/kernel32.lib" "$tmp/user32.lib"

@@ -10,6 +10,7 @@ Debugging tools used throughout:
 - `FL_WINEDEBUG='fixme-all,+loaddll,+seh' fl`: DLL loads and every exception (code, address as `module+offset`,
   registers) in the session's `wine.log`.
 - XTEST via python-xlib to click and drag inside XWayland windows without moving the real cursor.
+- `fbclick.exe` (`tools/fbclick.c`): a click delivered inside Wine, no pointer at all (see `fl scan-plugins` below).
 
 ## Clicks land ~50 px below the cursor
 
@@ -219,6 +220,38 @@ wrong memory. Here that memory was too small for the image, so the first `XShmPu
 segments the host has. `fl --no-sandbox` doesn't load the shim and shares the host's IPC namespace, so shared memory
 keeps working there. With the shim rebuilt, `fl setup` on a fresh prefix finished in about 30 seconds and the host
 segment's attach time no longer moved.
+
+## Scanning plugins unattended (`fl scan-plugins`)
+
+FL finds new plugins only when you press "Find installed plugins" in its Plugin Manager
+(`System/Tools/Plugin Manager/PluginManager.exe`), which has no command-line switch for it. `fl scan-plugins` runs
+it and presses the button with `tools/fbclick.c`:
+- **Finding the button:** `fbclick.exe "FL Studio Plugin Manager" --list` lists the window's child controls.
+  The button isn't a separate window. It's drawn inside the left panel, an Image-Line `TWPControl`, at
+  client (156, 49) in Plugin Manager 1.8. `fbclick` walks down to the deepest visible child under the point
+  (`ChildWindowFromPointEx`) and converts the coordinates into that child's.
+- **Posted clicks are ignored:** a `PostMessage` of mouse-move, button-down and button-up does nothing on
+  Image-Line's controls. They only react when the messages arrive synchronously (`SendMessage`), with a mouse-move
+  before the button-down (the control tracks the hover itself). Standard Win32 buttons accept either; use
+  `fbclick ... X Y post` for those.
+- **No pointer, no focus:** the messages go straight to the window's procedure, so the scan works on a hidden or
+  unfocused window, on any workspace, while you keep typing elsewhere. XTEST (used for the other bugs here) would
+  move the real cursor.
+- **When it's done:** the Plugin Manager doesn't say. It writes one `.nfo` per plugin (and a `.fst` for VSTs) under
+  `Documents/Image-Line/FL Studio/Presets/Plugin database/Installed`, and rewrites `VerifiedIDs.nfo`. `fl
+  scan-plugins` waits until that folder has had no writes for 45 s (`SCAN_QUIET`), then closes the window
+  (`WM_CLOSE`). A full rescan of a fresh prefix takes 2-3 minutes.
+
+## A second Wine command next to a running FL
+
+`fl wine` and `fl shell` used to start a new sandbox every time. Started while FL was running, the new sandbox
+shared FL's `/tmp` (and so its wineserver socket) but had its own PID namespace. The first program found FL's
+windows. A later one started `wineboot` as if the prefix were fresh, and FL was killed (exit 137, SIGKILL) a minute
+later. The likely cause: Wine expects every process of one session to see the same PIDs.
+
+Both now join FL's sandbox with `nsenter` when FL is running (as `fl windows` already did), so they share its
+wineserver and PID namespace. With FL closed they start their own sandbox as before. `fl install` still uses its
+own sandbox, because it mounts the installer's folder, so it refuses to run while FL is open.
 
 ## Sandbox notes
 

@@ -54,8 +54,9 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | `fl install SETUP.exe` | run any installer (FL, VST plugins) in the prefix, then show what it wrote to the registry |
 | `fl --regtrace` | launch FL logging every registry lookup; on exit, list what plugins looked for and didn't find (also `fl --regtrace install X.exe`, `fl --regtrace wine X.exe`) |
 | `fl reg ...` | registry tools: `misses`, `find`, `import`, `mirror`, `copy-from`, `export`, `add`/`query`/`delete` ([details](#plugins-installers-and-the-registry)) |
-| `fl wine ARGS` | any Wine command in the prefix, e.g. `fl wine winecfg`, `fl wine regedit` |
+| `fl wine ARGS` | any Wine command in the prefix, e.g. `fl wine winecfg`, `fl wine regedit` (joins FL's sandbox while FL runs) |
 | `fl shell` | a shell inside the sandbox: see exactly what FL can see |
+| `fl scan-plugins` | register newly installed plugins: runs FL's Plugin Manager, clicks "Find installed plugins" for you, closes it when the scan is done |
 | `fl windows` | list every window Wine has open for FL (find invisible / stuck dialogs) |
 | `fl close-dialogs` | close FL's message boxes (an invisible modal dialog blocking every click) |
 | `fl report` / `fl issues` / `fl sessions` | last session summary / recurring problems / history |
@@ -109,6 +110,29 @@ fl wine reg add 'HKCU\Software\Wine\WineASIO' /v 'Number of inputs' /t REG_DWORD
 fl wine reg add 'HKCU\Software\Wine\WineASIO' /v 'Number of outputs' /t REG_DWORD /d 2 /f
 # then in FL: Options -> Audio settings -> Device: WineASIO
 ```
+
+## Installing VST plugins
+
+**Your Linux plugins don't load in FL.** FL is a Windows program, so it needs the Windows build of each plugin
+(`.dll` or `.vst3` with `x86_64-win` inside), even if the same plugin is installed for Bitwig, Reaper or Ardour.
+Most free plugins publish both (Dexed, Surge XT, Vital, Dragonfly Reverb, TAL, Odin 2...). Linux-only plugins
+(LSP, most LV2) can't be used in FL.
+
+1. **Installer (`.exe`/`.msi`):** `fl install ~/Downloads/Plugin-Setup.exe`. It runs in FL's prefix and shows what
+   it wrote to the registry.
+2. **Zip with a `.vst3` folder:** copy the folder into the prefix's standard VST3 folder, the one FL searches:
+   ```sh
+   cp -r Plugin.vst3 ~/.local/share/wineprefixes/fl-studio/drive_c/Program\ Files/Common\ Files/VST3/
+   ```
+   VST2 `.dll`s go in `.../drive_c/Program Files/Common Files/VST2/`. Some plugins ship a data folder too: read
+   their README. Surge XT wants its `SurgeXTData` in `drive_c/ProgramData/Surge XT`, for example.
+3. **Register them:** `fl scan-plugins`. This is FL's own "Find installed plugins", but unattended. It works with FL
+   open or closed. New plugins show up in FL's browser under Plugin database > Installed > New, and in the
+   Channel rack's add menu.
+
+`fl scan-plugins` clicks the Plugin Manager's button for you with `fbclick.exe`, a tiny tool that clicks inside a Wine
+window without moving your pointer or taking focus (see [how it works](docs/HOW-IT-WORKS.md#scanning-plugins-unattended-fl-scan-plugins)).
+If a plugin scans but won't open, see the next section.
 
 ## Plugins, installers and the registry
 
@@ -273,6 +297,7 @@ bin/fl-reg                 registry tools behind fl reg / --regtrace / install d
 shim/noshape.c             LD_PRELOAD shim: no X shape masks on ARGB windows (black-box fix), no MIT-SHM in the sandbox
 hyprland/fl-studio.lua     Hyprland window rules + hooks (tiling, click offset, hidden window, focus, below-bar)
 tools/wenum.c, wclose.c    tiny Win32 tools behind `fl windows` / `fl close-dialogs` (build: tools/build.sh)
+tools/fbclick.c            clicks a point of a Wine window without the pointer or focus (`fl scan-plugins`)
 tools/extract-icon.py      FL's icon from your own FL64.exe into the icon theme (not redistributed here)
 desktop/fl64.exe.desktop   app menu entry, named after FL's window class so docks show the right icon
 docs/HOW-IT-WORKS.md       how each bug was found and why the fix works
@@ -294,5 +319,6 @@ The driver was not enabled FL Studio, FL Studio MIDI FAIL PipeWire-System, FL St
 offset Wine, FL Studio black box drag, FL Studio black rectangle transparency, FL Studio blank white window Wine,
 FL Studio covers waybar, FL Studio Edge WebView2 installer hang, VST plugin not loading Wine, VST2 registry Wine,
 plugin installer Wine registry, Wow6432Node Wine, wine reg add plugin, innoextract VST, extract plugin installer Linux,
-FL Studio plugin could not be loaded Linux, WINTRUST_DefaultVerify 80096004, Image-Line Linux,
+FL Studio plugin could not be loaded Linux, FL Studio install VST Linux, FL Studio VST3 Wine, Linux VST in FL Studio,
+FL Studio Plugin Manager scan Wine, Dexed FL Studio Linux, Surge XT FL Studio Linux, WINTRUST_DefaultVerify 80096004, Image-Line Linux,
 music production Linux, DAW on Linux.</sub>

@@ -25,9 +25,11 @@ echo "installed $BIN/fl, $BIN/fl-report and $BIN/fl-reg"
 make -C shim -s PREFIX="$LIB" install && echo "installed $LIB/noshape.so (fixes black boxes behind transparent windows)"
 
 if command -v clang >/dev/null && command -v llvm-dlltool >/dev/null && command -v ld >/dev/null; then
-  tools/build.sh >/dev/null && install -m755 tools/wenum.exe tools/wclose.exe "$LIB/" && echo "installed fl windows / fl close-dialogs tools"
+  tools/build.sh >/dev/null && install -m755 tools/wenum.exe tools/wclose.exe tools/fbclick.exe "$LIB/" \
+    && echo "installed fl windows / fl close-dialogs / fl scan-plugins tools"
 else
-  echo "skipped wenum.exe/wclose.exe (needs clang + llvm + binutils): fl windows / fl close-dialogs won't work"
+  echo "skipped wenum.exe/wclose.exe/fbclick.exe (needs clang + llvm + binutils): fl windows / fl close-dialogs /" \
+       "fl scan-plugins won't work"
 fi
 
 install -Dm644 desktop/fl64.exe.desktop "$APPS/fl64.exe.desktop"

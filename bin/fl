@@ -12,8 +12,11 @@
 #   fl install SETUP.exe   run an installer (FL, or a plugin's) in the prefix; the file's folder is mounted read-only;
 #                          prints what it wrote to the registry (saved in ~/.local/state/fl/installs/)
 #   fl reg ...             registry tools: misses, find, import, mirror, copy-from, add/query/delete (fl reg --help)
-#   fl wine ARGS...        run any wine command in the FL prefix, sandboxed (e.g. fl wine winecfg)
-#   fl shell [CMD]         a shell (or CMD) inside the sandbox: see exactly what FL can see
+#   fl wine ARGS...        run any wine command in the FL prefix, sandboxed (e.g. fl wine winecfg); joins FL's
+#                          sandbox while FL runs (a second sandbox next to a running FL can take FL down)
+#   fl shell [CMD]         a shell (or CMD) inside the sandbox: see exactly what FL can see (joins FL's too)
+#   fl scan-plugins        register newly installed plugins: runs FL's Plugin Manager and clicks "Find installed
+#                          plugins" for you, waits for the scan, closes it
 #   fl windows             list every window Wine has open for FL (finds invisible/stuck dialogs)
 #   fl close-dialogs       close FL's message boxes (an invisible modal dialog blocking all clicks)
 #   fl stats               live PipeWire view (quantum, DSP load, ERR = xruns)
@@ -140,6 +143,44 @@ sbx_join() { join_argv && "${JOIN[@]}" "$@"; }
 in_prefix() {
   if join_argv 2>/dev/null; then "${JOIN[@]}" "$@"
   else sbx -- sh -c '"$@"; rc=$?; wineserver -w; exit $rc' sh "$@"; fi
+}
+
+# fl scan-plugins: FL's Plugin Manager has no command line, so run it and click its "Find installed plugins" button
+# with fbclick.exe (a synchronous click inside Wine: no pointer, no focus). The scan is over when the plugin
+# database (Documents/Image-Line/FL Studio/Presets/Plugin database) has had no writes for SCAN_QUIET seconds.
+scan_plugins() {
+  local tool=$LIBDIR/fbclick.exe pm db
+  [[ -f $tool ]] || die "missing $tool (run ./install.sh from the repo)"
+  pm=$(find "$WINEPREFIX/drive_c/Program Files/Image-Line" -maxdepth 6 -iname PluginManager.exe 2>/dev/null | sort -V | tail -1)
+  [[ -n $pm ]] || die "FL's Plugin Manager not found (install FL first)"
+  db="$MUSIC/Image-Line/FL Studio/Presets/Plugin database"
+  cat >"$RUNDIR/tmp/fl-scan-plugins.sh" <<'SCAN'
+pm=$1 tool=$2 db=$3 quiet=$4 title="FL Studio Plugin Manager"
+last() { find "$db" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1; }
+wine "$pm" >/dev/null 2>&1 &
+wine "$tool" "$title" --wait 120 >/dev/null 2>&1 || { echo "fl: the Plugin Manager didn't open"; exit 1; }
+sleep 3   # its list fills in first
+before=$(last)
+# "Find installed plugins": the button at the top of the left panel (Plugin Manager 1.8)
+wine "$tool" "$title" 156 49 2>/dev/null | tr -d '\r'
+echo "fl: scanning (the Plugin Manager closes itself when the database has been quiet for $quiet s)"
+start=$(date +%s); seen=0
+while sleep 3; do
+  now=$(date +%s); l=$(last)
+  [[ ${l:-0} -gt ${before:-0} ]] && seen=1
+  if (( seen && now - l >= quiet )) || (( !seen && now - start >= 90 )); then break; fi
+done
+(( seen )) || echo "fl: nothing was written: no new plugins, or the click missed (run it by hand: fl wine PluginManager.exe)"
+wine "$tool" "$title" --close >/dev/null 2>&1
+wait
+SCAN
+  local args=(bash /tmp/fl-scan-plugins.sh "$pm" "$tool" "$db" "${SCAN_QUIET:-45}")
+  if join_argv 2>/dev/null; then "${JOIN[@]}" "${args[@]}"
+  else sbx -- sh -c '"$@"; wineserver -w' sh "${args[@]}"; fi
+  rm -f "$RUNDIR/tmp/fl-scan-plugins.sh"
+  echo "fl: done. Third-party plugins FL knows (new ones are also under Plugin database > Installed > New):"
+  (cd "$db/Installed" 2>/dev/null && find . -mindepth 3 -name '*.nfo' -not -path './*/Fruity/*' -not -path './*/New/*' \
+     -not -name 'FL Studio VSTi*' | sed 's|^\./||; s/\.nfo$//' | sort | sed 's/^/  /')
 }
 
 # --regtrace: Wine's relay log for the registry functions only (RelayInclude), +reg for the key handles they return,
@@ -319,6 +360,8 @@ case "${1:-}" in
     "${JOIN[@]}" wine "$tool" 2>/dev/null | tr -d '\r'; exit ;;
   install)
     [[ -n ${2:-} && -f $2 ]] || die "usage: fl install /path/to/setup.exe"
+    # an installer needs its own sandbox (its folder is mounted in); one next to a running FL can take FL down
+    if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then die "close FL first (an installer runs in its own sandbox)"; fi
     src=$(realpath "$2")
     rec=$STATE_DIR/installs/$(date +%Y-%m-%d_%H-%M-%S)_$(basename "$src" | tr -c 'A-Za-z0-9._-' _ | cut -c1-60)
     mkdir -p "$rec/before" "$rec/after"
@@ -348,7 +391,10 @@ case "${1:-}" in
       sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@" >"$rec/wine.log" 2>&1 || true
       registry_misses "$rec" "$rec/wine.log"; echo "fl: saved in $rec"; exit
     fi
+    if join_argv 2>/dev/null; then exec "${JOIN[@]}" wine "$@"; fi
     sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
+  scan-plugins)
+    scan_plugins; exit ;;
   reg)
     shift; WINEDEBUG=-all
     sub=${1:-help}; (( $# )) && shift
@@ -396,7 +442,9 @@ USAGE
     esac
     exit ;;
   shell)
-    shift; (( $# )) || set -- bash; sbx -- "$@"; exit ;;
+    shift; (( $# )) || set -- bash
+    if join_argv 2>/dev/null; then exec "${JOIN[@]}" "$@"; fi
+    sbx -- "$@"; exit ;;
   kill)
     sbx_join wineserver -k 2>/dev/null || true; studio_off; exit ;;
   stats)
