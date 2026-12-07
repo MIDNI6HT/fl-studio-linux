@@ -308,6 +308,8 @@ docs/HOW-IT-WORKS.md       how each bug was found and why the fix works
 - [Torbuntu/fl-studio-linux-setup](https://github.com/Torbuntu/fl-studio-linux-setup): a step-by-step guide with
   Bottles (GUI) instead of a script; tips on FL account sign-in through the browser (`x-scheme-handler/flstudio`).
 - [Kron4ek/Wine-Builds](https://github.com/Kron4ek/Wine-Builds), [WineASIO](https://github.com/wineasio/wineasio).
+- [flbridge](https://github.com/y-essine/flbridge): control FL Studio from scripts and agents (mixer, channels,
+  notes, plugin parameters, silent listening), built on this setup.
 
 Issues and PRs welcome, especially window rules for KDE/GNOME/Sway and reports from other distros.
 
