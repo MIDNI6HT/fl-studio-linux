@@ -1,7 +1,7 @@
 # Maintainer: y-essine
 pkgname=fl-studio-linux-git
 _name=fl-studio-linux
-pkgver=r0
+pkgver=r14.e3de73d
 pkgrel=1
 pkgdesc="FL Studio on Linux: sandboxed Wine launcher with fixes for fonts, plugins, windows and low-latency audio"
 arch=(x86_64)
