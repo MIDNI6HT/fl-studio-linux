@@ -26,32 +26,45 @@ welcome). Running it on another distro or desktop? An issue saying what worked h
 
 ## Quick start
 
-Install what it needs (one line for your distro):
+**1. Install fl**, the easiest way for your distro:
+
+| Distro | Install |
+|---|---|
+| Debian, Ubuntu, Mint, Pop!_OS | download `fl-studio-linux_*_amd64.deb` from [Releases](https://github.com/y-essine/fl-studio-linux/releases/latest), then `sudo apt install ./fl-studio-linux_*_amd64.deb` |
+| Fedora, Nobara | download `fl-studio-linux-*.x86_64.rpm` from [Releases](https://github.com/y-essine/fl-studio-linux/releases/latest), then `sudo dnf install ./fl-studio-linux-*.x86_64.rpm` |
+| openSUSE | the same `.rpm`, then `sudo zypper install --allow-unsigned-rpm ./fl-studio-linux-*.x86_64.rpm` |
+| Arch, Manjaro, EndeavourOS, CachyOS | `git clone https://github.com/y-essine/fl-studio-linux && cd fl-studio-linux/aur && makepkg -si` |
+| Anything else | from source, below |
+
+The packages pull in everything fl needs. From source instead (any distro, installs into `~/.local`, no root):
 
 ```sh
-sudo pacman -S --needed bubblewrap jq util-linux fontconfig python base-devel curl xz ttf-liberation ttf-dejavu noto-fonts-cjk pipewire pipewire-jack   # Arch, Manjaro, EndeavourOS, CachyOS, Omarchy
-sudo apt install bubblewrap jq util-linux fontconfig python3 build-essential curl xz-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk pipewire-bin pipewire-jack   # Debian, Ubuntu, Mint, Pop!_OS
-sudo dnf install bubblewrap jq util-linux fontconfig python3 gcc make curl xz liberation-sans-fonts dejavu-sans-fonts google-noto-sans-cjk-fonts pipewire-utils pipewire-jack-audio-connection-kit   # Fedora, Nobara
+sudo pacman -S --needed bubblewrap jq util-linux fontconfig python base-devel curl xz ttf-liberation ttf-dejavu noto-fonts-cjk pipewire pipewire-jack   # Arch
+sudo apt install bubblewrap jq util-linux fontconfig python3 build-essential curl xz-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk pipewire-bin pipewire-jack   # Debian, Ubuntu
+sudo dnf install bubblewrap jq util-linux fontconfig python3 gcc make curl xz liberation-sans-fonts dejavu-sans-fonts google-noto-sans-cjk-fonts pipewire-utils pipewire-jack-audio-connection-kit   # Fedora
 sudo zypper install bubblewrap jq gawk util-linux fontconfig python3 gcc make curl xz liberation-fonts dejavu-fonts noto-sans-cjk-fonts pipewire-tools pipewire-libjack-0_3   # openSUSE
+git clone https://github.com/y-essine/fl-studio-linux && cd fl-studio-linux && ./install.sh
 ```
 
-Then:
+**2. Set up FL Studio**, as your user:
 
 ```sh
-git clone https://github.com/y-essine/fl-studio-linux && cd fl-studio-linux
-./install.sh                                    # fl into ~/.local/bin, its tools into ~/.local/lib/fl, an app menu entry
+fl doctor                                       # checks everything fl needs and prints the fix for anything missing
 fl setup                                        # downloads the tested Wine build (~100 MB, checksum-verified), creates the prefix
 fl install ~/Downloads/flstudio_win64_*.exe     # the official installer, run in the sandbox
 fl                                              # or "FL Studio" in your app menu; fl --online once to sign in
 fl asio                                         # optional: WineASIO, low-latency audio through PipeWire
 ```
 
+Something wrong? Run `fl doctor` first; when you [open an issue](https://github.com/y-essine/fl-studio-linux/issues/new/choose),
+paste its output.
+
 - `fl setup` creates the prefix (`~/.local/share/wineprefixes/fl-studio`), adds the fonts FL and FLEX load by file
   name, sets up crash capture and turns off the Edge updater. The Wine build is Kron4ek's
   `wine-11.23-staging-amd64-wow64`; FL Studio 26.1.4 and newer need Wine 11.21 or newer (older Wine fails the
   installer's certificate: `WINTRUST_DefaultVerify returning 80096004`, fixed by
   [MR 11824](https://gitlab.winehq.org/wine/wine/-/merge_requests/11824)). For another build: `FL_WINE_BUILD=/path`.
-- **Hyprland**: copy `hyprland/fl-studio.lua` to `~/.config/hypr/` and add `require("fl-studio")` to `hyprland.lua`.
+- **Hyprland**: copy `hyprland/fl-studio.lua` (packages: `/usr/share/fl-studio-linux/hyprland/`) to `~/.config/hypr/` and add `require("fl-studio")` to `hyprland.lua`.
 
 Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder). Override with `FL_MUSIC`.
 
@@ -63,6 +76,7 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | `fl -q 64` / `fl -q 256` | other buffer size (64 = 1.3 ms, 256 = 5.3 ms at 48 kHz) |
 | `fl --online` | allow network (sign-in, registration, FL Cloud, plugin activation, FLEX pack downloads) |
 | `fl --wayland` | Wine's native Wayland driver instead of XWayland (still loses FL dialogs in Wine 11) |
+| `fl doctor` | check everything fl needs (sandbox, display, Wine, prefix, fonts, audio, MIDI), with the fix for each problem for your distro |
 | `fl setup` | download the tested Wine build (first time), create or repair the prefix (fonts, crash capture, Edge updater off) |
 | `fl asio` | build WineASIO against the Wine build, install and register it, set it to follow `fl -q` |
 | `fl install SETUP.exe` | run any installer (FL, VST plugins) in the prefix, then show what it wrote to the registry |
@@ -97,7 +111,7 @@ Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder).
 | **`fl setup` hangs for minutes**, then `wine: could not load kernel32.dll, status c0000135`; the output has `X Error of failed request: BadValue` ... `130 (MIT-SHM)` ... `X_ShmPutImage` (seen on CachyOS) | The sandbox has its own SysV IPC namespace, where shared-memory ids start again at 0. When the host has a segment with the same id that the X server may attach (CachyOS: `ananicy-cpp` keeps a world-readable one, see `ipcs -m`), XWayland attaches that one instead of Wine's, and Wine's first draw kills `wineboot` halfway through creating the prefix | `noshape.so` makes Wine skip X shared memory (`./install.sh` builds it). If `fl setup` already failed this way, delete that half-made prefix (`~/.local/share/wineprefixes/fl-studio`, nothing is installed in it yet) and run `fl setup` again |
 | **Installer hangs at the end** / Wine processes never exit | Microsoft Edge WebView2 / EdgeUpdate keeps running (forever when offline) | `fl` kills leftovers 15 s after FL exits; `fl setup` disables the `edgeupdate` services; `fl kill` stops everything |
 | `fl setup` or `fl` prints **"Authorization required"**, then **"no driver could be loaded"** (nodrv) | the X server wants the `$XAUTHORITY` cookie (KDE's and GNOME's XWayland, Xorg started by GDM, SDDM or LightDM) | `fl` passes the cookie file into the sandbox (read only) whenever `$XAUTHORITY` or `~/.Xauthority` exists; if your display manager keeps it elsewhere, `export XAUTHORITY=/path/to/it` |
-| **`bwrap: setting up uid map: Permission denied`** or `No permissions to create new namespace` (Ubuntu 23.10+, some hardened kernels) | unprivileged user namespaces are restricted (AppArmor's `apparmor_restrict_unprivileged_userns`, or `kernel.unprivileged_userns_clone=0`) | Ubuntu: `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` (lasting: a file in `/etc/sysctl.d/`), or add an AppArmor profile allowing `userns` for `/usr/bin/bwrap`. Last resort: `fl --no-sandbox` |
+| **`bwrap: setting up uid map: Permission denied`** or `No permissions to create new namespace` (Ubuntu 23.10+, some hardened kernels) | unprivileged user namespaces are restricted (AppArmor's `apparmor_restrict_unprivileged_userns`, or `kernel.unprivileged_userns_clone=0`) | `fl doctor` prints the fix. Ubuntu: an AppArmor profile that lets only bubblewrap create namespaces, `/etc/apparmor.d/fl-bwrap`: `abi <abi/4.0>, include <tunables/global> profile fl-bwrap /usr/bin/bwrap flags=(unconfined) { userns, }`, loaded with `sudo apparmor_parser -r /etc/apparmor.d/fl-bwrap` (the same rule Ubuntu ships for Chrome and others; not yet tested on Ubuntu itself). Weaker, for every program: `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. Last resort: `fl --no-sandbox` |
 | **App launcher does nothing** when FL is already running | second instance | `fl` focuses the running window instead (Hyprland) |
 | Error dialogs are **invisible** but FL won't take clicks (native Wayland driver) | winewayland drops some modal dialog surfaces | use the default X11 mode; `fl close-dialogs` closes stuck message boxes |
 | **Crackles / xruns** | buffer too small, CPU governor, other audio apps | `fl -q 256`, check `fl report` (xruns are logged with timestamps), `fl stats` |
@@ -123,6 +137,8 @@ needed. On Debian and Ubuntu that library isn't the default `libjack.so.0` (JACK
 runs, with Wine's own audio and without studio mode.
 
 ## Installing VST plugins
+
+Which plugins and installers work under Wine, and the known fixes: [docs/PLUGINS.md](docs/PLUGINS.md).
 
 **Your Linux plugins don't load in FL.** FL is a Windows program, so it needs the Windows build of each plugin
 (`.dll` or `.vst3` with `x86_64-win` inside), even if the same plugin is installed for Bitwig, Reaper or Ardour.

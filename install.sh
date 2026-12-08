@@ -35,6 +35,7 @@ else
        "fl scan-plugins won't work"
 fi
 
+install -Dm644 hyprland/fl-studio.lua "${XDG_DATA_HOME:-$HOME/.local/share}/fl-studio-linux/hyprland/fl-studio.lua"   # fl doctor compares yours with it
 install -Dm644 desktop/fl64.exe.desktop "$APPS/fl64.exe.desktop"
 sed -i "s|^Exec=fl$|Exec=$BIN/fl|" "$APPS/fl64.exe.desktop"
 echo "installed $APPS/fl64.exe.desktop"
@@ -52,6 +53,7 @@ case ":$PATH:" in *":$BIN:"*) ;; *) echo "note: add $BIN to your PATH";; esac
 cat <<MSG
 
 Next:
+  0. fl doctor                                        (checks everything and says how to fix what's missing)
   1. fl setup                                         (downloads the tested Wine build the first time, ~100 MB)
   2. fl install ~/Downloads/flstudio_win64_*.exe      (official installer from image-line.com)
   3. fl                                               (or launch "FL Studio" from your app menu)

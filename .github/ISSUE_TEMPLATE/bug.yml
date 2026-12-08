@@ -1,0 +1,35 @@
+name: Something doesn't work
+description: FL Studio, a plugin or fl itself misbehaves
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Two command outputs answer most questions before anyone has to ask them.
+        Check the [troubleshooting table](https://github.com/y-essine/fl-studio-linux#troubleshooting-symptom--fix) first: your symptom may have a fix there.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got instead (error text, screenshots welcome).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: fl doctor
+      description: Paste the output of `fl doctor`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: fl report
+      description: If FL started, paste `fl report` from the session where it went wrong (`fl sessions` lists them). It lists crashes, Wine errors and the DLL that was loading. Leave empty if FL never started.
+      render: markdown
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin, installer or FL feature involved
+      placeholder: e.g. Serum 2 1.0.3, Native Access 2, FL Cloud sounds, drag and drop from Dolphin

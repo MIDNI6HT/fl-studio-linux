@@ -1,0 +1,19 @@
+name: It works on my setup
+description: Tell us a distro, desktop or plugin that works (or what it took), so the next person knows
+labels: [works-on]
+body:
+  - type: textarea
+    id: doctor
+    attributes:
+      label: fl doctor
+      description: Paste the output of `fl doctor` (it says which distro, desktop and audio setup).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What works, and anything you had to do
+      placeholder: "FL 26.1.7, Serum 1 and Vital work; Kontakt 8 needed ...; KDE Plasma 6: no window rules needed"
+    validations:
+      required: true

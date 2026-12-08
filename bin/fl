@@ -2,6 +2,7 @@
 # fl: run FL Studio under Wine (Kron4ek staging build, own prefix) in "studio mode", sandboxed,
 # recording every run so problems can be found and fixed later.
 #
+#   fl doctor              check everything fl needs, with the fix for each problem (paste it into issues)
 #   fl setup               download the tested Wine build (first time), create/repair the Wine prefix (fonts FLEX
 #                          needs, crash capture, Edge updater off)
 #   fl asio                build and install WineASIO (low-latency audio through PipeWire), set to follow -q
@@ -41,6 +42,7 @@
 # DLL loads), crash.txt (winedbg backtraces), hang-*.txt, xruns.log, marks.log, kernel.log, coredumps.log,
 # meta.json, summary.md.
 set -euo pipefail
+FL_VERSION=0.1.0
 
 # The Wine build fl is tested with: fl setup downloads it (checked against its SHA-256) unless FL_WINE_BUILD names one.
 WINE_VERSION=11.23
@@ -74,7 +76,12 @@ if [[ $WINEPREFIX == "$HOME/.local/share/wineprefixes/fl-studio" ]]; then RUNDIR
 SAVED=$STATE_DIR/saved-force-quantum
 KEEP_SESSIONS=60
 SANDBOX=1 ONLINE=0 REGTRACE=0 DISPLAY_MODE=x11   # Wine's Wayland driver loses FL dialogs (2026-12); X11 is the default
-mkdir -p "$SESSIONS" "$LIVE" "$MUSIC" "$RUNDIR/tmp"
+mkdir -p "$SESSIONS" "$LIVE" "$MUSIC"
+if ! mkdir -p "$RUNDIR/tmp" 2>/dev/null && [[ ${1:-} != @(doctor|--version|-h|--help) ]]; then
+  echo "fl: can't create $RUNDIR: no runtime folder (XDG_RUNTIME_DIR${XDG_RUNTIME_DIR:+=$XDG_RUNTIME_DIR})." \
+       "Run fl from your desktop session, not su, sudo or a bare ssh login." >&2
+  exit 1
+fi
 
 die() { echo "fl: $*" >&2; [[ -t 2 ]] || notify-send -a "FL Studio" "fl" "$*" 2>/dev/null || true; exit 1; }
 
@@ -232,6 +239,172 @@ setup_asio() {
   echo "fl: WineASIO installed. In FL: Options > Audio settings > Device: WineASIO (buffer: fl -q FRAMES)"
 }
 
+# fl doctor: check everything fl depends on, print the fix for each problem (for this distro), exit 1 on a failure.
+# Its output is what an issue report needs (fl doctor > doctor.txt).
+doctor() {
+  local fails=0 warns=0 id="" like="" pretty="" v
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    id=$(. /etc/os-release; echo "${ID:-}") like=$(. /etc/os-release; echo "${ID_LIKE:-}") pretty=$(. /etc/os-release; echo "${PRETTY_NAME:-}")
+  fi
+  local family
+  case " $id $like " in
+    *" arch "*) family=arch ;; *" debian "*|*" ubuntu "*) family=debian ;;
+    *" fedora "*|*" rhel "*) family=fedora ;; *" suse "*|*" opensuse "*) family=suse ;; *) family="" ;;
+  esac
+  [[ -e /run/ostree-booted ]] && family=ostree
+  # pkg ARCH DEBIAN FEDORA SUSE: the install command for this distro
+  pkg() {
+    case $family in
+      arch) echo "sudo pacman -S --needed $1" ;; debian) echo "sudo apt install $2" ;;
+      fedora) echo "sudo dnf install $3" ;; suse) echo "sudo zypper install $4" ;;
+      ostree) echo "rpm-ostree install $3 (then reboot), or run fl from a distrobox" ;;
+      *) echo "install: $1 (Arch) / $2 (Debian, Ubuntu) / $3 (Fedora) / $4 (openSUSE)" ;;
+    esac
+  }
+  ok()   { printf '  ok    %s\n' "$*"; }
+  info() { printf '  --    %s\n' "$*"; }
+  warn() { printf '  WARN  %s\n' "$1"; shift; for l in "$@"; do printf '        %s\n' "$l"; done; warns=$((warns + 1)); }
+  fail() { printf '  FAIL  %s\n' "$1"; shift; for l in "$@"; do printf '        %s\n' "$l"; done; fails=$((fails + 1)); }
+
+  echo "fl doctor (fl $FL_VERSION)"
+  echo "System"
+  info "${pretty:-unknown distro} | kernel $(uname -r) | ${XDG_CURRENT_DESKTOP:-no desktop name} (${XDG_SESSION_TYPE:-?})"
+  info "fl: $(readlink -f "${BASH_SOURCE[0]}") | helpers: $LIBDIR"
+
+  if [[ -z ${XDG_RUNTIME_DIR:-} || ! -w $RT ]]; then
+    fail "no usable runtime folder (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset})" \
+         "run fl from your desktop session's terminal, not su, sudo or a bare ssh login"
+  fi
+  echo "Commands"
+  local c miss=()
+  for c in bwrap jq nsenter fc-list fc-match awk tar xz sha256sum; do command -v "$c" >/dev/null || miss+=("$c"); done
+  command -v curl >/dev/null || command -v wget >/dev/null || miss+=(curl)
+  if (( ${#miss[@]} )); then
+    fail "missing: ${miss[*]}" "$(pkg "bubblewrap jq util-linux fontconfig gawk tar xz curl" "bubblewrap jq util-linux fontconfig gawk tar xz-utils curl" "bubblewrap jq util-linux fontconfig gawk tar xz curl" "bubblewrap jq util-linux fontconfig gawk tar xz curl")"
+  else ok "bwrap, jq, nsenter, fontconfig, awk, tar, xz, sha256sum, curl/wget"; fi
+
+  echo "Sandbox"
+  local err
+  if ! command -v bwrap >/dev/null; then fail "no bubblewrap (see Commands)"
+  elif err=$(bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net --ro-bind / / --proc /proc --dev /dev true 2>&1); then
+    ok "bubblewrap can create its namespaces"
+  else
+    local fix=()
+    if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+      local bw; bw=$(readlink -f "$(command -v bwrap)")
+      fix=("AppArmor blocks unprivileged user namespaces (Ubuntu 23.10+). Allow them for bubblewrap only:"
+           "  printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile fl-bwrap $bw flags=(unconfined) {\\n  userns,\\n}\\n' \\"
+           "    | sudo tee /etc/apparmor.d/fl-bwrap && sudo apparmor_parser -r /etc/apparmor.d/fl-bwrap"
+           "  (or for everything, weaker: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0)")
+    elif [[ $(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null) == 0 ]]; then
+      fix=("unprivileged user namespaces are off:"
+           "  echo 'kernel.unprivileged_userns_clone=1' | sudo tee /etc/sysctl.d/60-fl-userns.conf && sudo sysctl --system")
+    elif [[ $(cat /proc/sys/user/max_user_namespaces 2>/dev/null) == 0 ]]; then
+      fix=("user.max_user_namespaces is 0:"
+           "  echo 'user.max_user_namespaces=15000' | sudo tee /etc/sysctl.d/60-fl-userns.conf && sudo sysctl --system")
+    else fix=("(running inside a container? bubblewrap needs user namespaces there too)"); fi
+    fail "bubblewrap can't create a sandbox: ${err%%$'\n'*}" "${fix[@]}" "last resort, unsandboxed: fl --no-sandbox"
+  fi
+
+  echo "Display"
+  if [[ -z ${DISPLAY:-} ]]; then
+    fail "DISPLAY isn't set: no X server or XWayland" "start FL from your desktop session; on Wayland, XWayland must be enabled"
+  else
+    local n=${DISPLAY#*:}; n=${n%%.*}
+    if [[ ${DISPLAY%%:*} != "" && ${DISPLAY%%:*} != unix ]]; then fail "DISPLAY=$DISPLAY is a remote X server: the sandbox only reaches local ones"
+    elif [[ -S /tmp/.X11-unix/X$n ]]; then ok "X server $DISPLAY (/tmp/.X11-unix/X$n)"
+    else fail "no socket /tmp/.X11-unix/X$n for DISPLAY=$DISPLAY"; fi
+    # an X server started with -auth wants the cookie; find the file it uses
+    local auth; auth=$(ps -eo args= 2>/dev/null | grep -E '^[^ ]*(Xwayland|Xorg|X) ' | grep -oE -- '-auth [^ ]+' | head -1 | cut -d' ' -f2 || true)
+    if [[ -n $XAUTH ]]; then ok "X cookie: $XAUTH (passed into the sandbox)"
+    elif [[ -n $auth ]]; then
+      warn "the X server uses a cookie ($auth) but XAUTHORITY isn't set: Wine will get \"Authorization required\"" \
+           "export XAUTHORITY=$auth   (if that file is yours, or the one your session sets)"
+    else ok "X server needs no cookie"; fi
+  fi
+  [[ -n ${WAYLAND_DISPLAY:-} ]] && info "Wayland session ($WAYLAND_DISPLAY): FL runs through XWayland (fl --wayland: Wine's native driver)"
+  [[ -d /dev/dri ]] && ok "GPU (/dev/dri)" || warn "no /dev/dri: no GPU acceleration (FL still runs, slower UI)"
+  if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+    local rules=${XDG_CONFIG_HOME:-$HOME/.config}/hypr/fl-studio.lua shipped
+    shipped=$(readlink -f "$LIBDIR/../../share/fl-studio-linux/hyprland/fl-studio.lua" 2>/dev/null || true)
+    if [[ ! -f $rules ]]; then
+      warn "Hyprland without fl's window rules: clicks land below the cursor, dialogs float wrong" \
+           "cp ${shipped:-hyprland/fl-studio.lua} ~/.config/hypr/ and add require(\"fl-studio\") to hyprland.lua"
+    elif ! grep -qs 'fl-studio' "${XDG_CONFIG_HOME:-$HOME/.config}"/hypr/hyprland.{lua,conf}; then
+      warn "fl-studio.lua is in ~/.config/hypr but hyprland.lua doesn't require(\"fl-studio\")"
+    elif [[ -f $shipped ]] && ! cmp -s "$rules" "$shipped"; then
+      warn "your ~/.config/hypr/fl-studio.lua differs from the shipped one (an update?)" "diff $shipped $rules"
+    else ok "Hyprland window rules"; fi
+  else
+    case " ${XDG_CURRENT_DESKTOP:-} " in
+      *[Ss]way*|*i3*|*river*|*niri*|*bspwm*|*dwm*|*awesome*|*qtile*)
+        warn "tiling window manager: if clicks land below the cursor, FL's main window needs fullscreen (see the README's troubleshooting)" ;;
+    esac
+  fi
+
+  echo "Wine"
+  if [[ -x $WINE_BUILD/bin/wine ]]; then
+    v=$("$WINE_BUILD/bin/wine" --version 2>/dev/null || echo "?")
+    if [[ -n ${FL_WINE_BUILD:-} ]]; then info "$v from FL_WINE_BUILD=$FL_WINE_BUILD (fl is tested with $WINE_VERSION staging)"
+    else ok "$v ($WINE_BUILD)"; fi
+  else fail "no Wine build in $WINE_BUILD" "fl setup (downloads it)"; fi
+  local fixes=0 f
+  [[ -f $LIBDIR/noshape.so ]] && ok "noshape.so (black boxes, MIT-SHM)" || \
+    warn "no $LIBDIR/noshape.so: black boxes behind dragged names; fl setup can hang on some systems" "rerun ./install.sh (needs gcc and make)"
+  for f in wenum wclose fbclick; do [[ -f $LIBDIR/$f.exe ]] || fixes=1; done
+  (( fixes )) && info "no wenum/wclose/fbclick.exe: fl windows, close-dialogs and scan-plugins won't work (./install.sh with clang, llvm)"
+
+  echo "Prefix ($WINEPREFIX)"
+  if [[ ! -f $WINEPREFIX/system.reg ]]; then fail "no prefix yet" "fl setup"
+  else
+    ok "prefix exists"
+    local fonts=$WINEPREFIX/drive_c/windows/Fonts missf=()
+    for f in arial.ttf arialbd.ttf verdana.ttf verdanab.ttf msgothic.ttc; do [[ -e $fonts/$f ]] || missf+=("$f"); done
+    if [[ " ${missf[*]} " == *" msgothic.ttc "* && ${#missf[@]} == 1 ]]; then
+      warn "no msgothic.ttc: sharps and flats missing in note names" "$(pkg noto-fonts-cjk fonts-noto-cjk google-noto-sans-cjk-fonts noto-sans-cjk-fonts), then fl setup"
+    elif (( ${#missf[@]} )); then
+      if fc-list "Liberation Sans" 2>/dev/null | grep -q .; then fail "fonts missing in the prefix: ${missf[*]} (FLEX won't load)" "fl setup"
+      else fail "fonts missing: ${missf[*]} (FLEX won't load)" "$(pkg "ttf-liberation ttf-dejavu" "fonts-liberation fonts-dejavu-core" "liberation-sans-fonts dejavu-sans-fonts" "liberation-fonts dejavu-fonts"), then fl setup"; fi
+    else ok "fonts FL and FLEX load by name"; fi
+    local exe; exe=$(find_fl)
+    if [[ -n $exe ]]; then ok "FL Studio: ${exe#"$WINEPREFIX/drive_c/"}"
+    else fail "FL Studio isn't installed" "fl install ~/Downloads/flstudio_win64_*.exe"; fi
+    if grep -qs 'wineasio' "$WINEPREFIX/system.reg"; then ok "WineASIO registered"
+    else info "no WineASIO (optional low latency: fl asio)"; fi
+  fi
+  local free; free=$(df -Pk "$(dirname "$WINEPREFIX")" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }' || true)
+  [[ -n $free ]] && { (( free >= 5 )) && ok "${free} GB free for the prefix" || warn "only ${free} GB free where the prefix lives (FL + Wine take about 4 GB)"; }
+  ok "projects and samples: $MUSIC (FL's Documents; FL_MUSIC changes it)"
+
+  echo "Audio"
+  if command -v pw-metadata >/dev/null; then
+    local rate; rate=$(timeout 3 pw-metadata -n settings 0 clock.rate 2>/dev/null | sed -n "s/.*value:'\([0-9]*\)'.*/\1/p" | head -1 || true)
+    if [[ -n $rate ]]; then ok "PipeWire running (${rate} Hz); studio mode sets the buffer to $QUANTUM frames"
+    else warn "pw-metadata can't reach PipeWire: studio mode won't set the buffer size" "is PipeWire your sound server? (systemctl --user status pipewire)"; fi
+    [[ -S $RT/pipewire-0 ]] || warn "no $RT/pipewire-0 socket: FL gets no audio through PipeWire in the sandbox"
+  else
+    info "no PipeWire tools: FL uses Wine's audio, without studio mode ($(pkg pipewire pipewire-bin pipewire-utils pipewire-tools) if you have PipeWire)"
+  fi
+  if [[ -n $PW_JACK ]] || [[ -e /usr/lib/libjack.so.0 || -e /usr/lib64/libjack.so.0 ]]; then ok "JACK library for WineASIO${PW_JACK:+ from PipeWire: $PW_JACK}"
+  else info "no libjack.so.0: WineASIO needs it ($(pkg pipewire-jack pipewire-jack pipewire-jack-audio-connection-kit pipewire-libjack-0_3))"; fi
+  if [[ -c /dev/ntsync ]]; then
+    [[ -r /dev/ntsync && -w /dev/ntsync ]] && ok "ntsync (fast Wine synchronisation)" || warn "/dev/ntsync exists but isn't readable and writable by you"
+  elif modinfo ntsync >/dev/null 2>&1; then
+    warn "ntsync isn't loaded: Wine uses slower synchronisation" "sudo modprobe ntsync; to keep it: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf"
+  else info "no ntsync in this kernel (Linux 6.14+): Wine uses its slower synchronisation, fine for most projects"; fi
+  if pgrep -x rtkit-daemon >/dev/null || [[ $(ulimit -r) != 0 ]]; then ok "real-time scheduling available (rtkit or rtprio $(ulimit -r))"
+  else info "no rtkit and no rtprio limit: audio threads can't get real-time priority (more xruns at small buffers)"; fi
+  local gov; gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true)
+  [[ -n $gov ]] && info "CPU governor: $gov$([[ $gov == powersave ]] && echo " (on xruns try performance mode)")"
+  [[ -c /dev/snd/seq ]] && ok "MIDI (ALSA sequencer)" || warn "no /dev/snd/seq: MIDI keyboards won't show up" "sudo modprobe snd-seq"
+
+  echo
+  if (( fails )); then echo "$fails problem(s) to fix, $warns warning(s)."; return 1
+  elif (( warns )); then echo "FL should run; $warns warning(s) above."
+  else echo "Everything fl needs is in place."; fi
+}
+
 # fl scan-plugins: FL's Plugin Manager has no command line, so run it and click its "Find installed plugins" button
 # with fbclick.exe (a synchronous click inside Wine: no pointer, no focus). The scan is over when the plugin
 # database (Documents/Image-Line/FL Studio/Presets/Plugin database) has had no writes for SCAN_QUIET seconds.
@@ -300,7 +473,8 @@ registry_misses() {
 
 find_fl() {
   [[ -n ${FL_EXE:-} ]] && { echo "$FL_EXE"; return; }   # testing hook
-  find "$WINEPREFIX/drive_c/Program Files/Image-Line" -maxdepth 3 -iname 'FL64.exe' 2>/dev/null | sort -V | tail -1
+  # no Image-Line folder yet: find fails, and with pipefail that would end the script silently
+  { find "$WINEPREFIX/drive_c/Program Files/Image-Line" -maxdepth 3 -iname 'FL64.exe' 2>/dev/null || true; } | sort -V | tail -1
 }
 
 pw_setting() {
@@ -401,13 +575,15 @@ while :; do
     *) break ;;
   esac
 done
-[[ $DISPLAY_MODE == x11 && -z ${DISPLAY:-} ]] && die "X11 mode needs \$DISPLAY (XWayland); try --wayland"
-if [[ $DISPLAY_MODE == x11 ]]; then
+# commands that open no window (and fl doctor, which reports display problems itself) skip the display checks
+case "${1:-}" in doctor|--version|-h|--help|report|issues|sessions|stats|mark) NODISPLAY=1 ;; *) NODISPLAY=0 ;; esac
+(( NODISPLAY )) || [[ $DISPLAY_MODE != x11 || -n ${DISPLAY:-} ]] || die "X11 mode needs \$DISPLAY (XWayland); try --wayland"
+if (( ! NODISPLAY )) && [[ $DISPLAY_MODE == x11 ]]; then
   n=${DISPLAY#*:}; n=${n%%.*}
   [[ ${DISPLAY%%:*} == "" || ${DISPLAY%%:*} == unix ]] && [[ -S /tmp/.X11-unix/X$n ]] \
     || die "DISPLAY=$DISPLAY isn't a local X server socket (/tmp/.X11-unix/X$n): the sandbox needs one (--no-sandbox for remote X)"
 fi
-[[ $DISPLAY_MODE == wayland && -z ${WAYLAND_DISPLAY:-} ]] && die "no \$WAYLAND_DISPLAY (drop --wayland)"
+(( NODISPLAY )) || [[ $DISPLAY_MODE != wayland || -n ${WAYLAND_DISPLAY:-} ]] || die "no \$WAYLAND_DISPLAY (drop --wayland)"
 
 case "${1:-}" in
   setup)
@@ -503,6 +679,10 @@ case "${1:-}" in
     sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
   scan-plugins)
     scan_plugins; exit ;;
+  doctor)
+    doctor; exit ;;
+  --version)
+    echo "fl $FL_VERSION"; exit ;;
   asio)
     [[ -f $WINEPREFIX/system.reg ]] || die "run fl setup first"
     setup_asio; exit ;;

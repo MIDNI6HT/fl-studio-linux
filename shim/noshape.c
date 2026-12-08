@@ -5,9 +5,18 @@
  * depth-32 windows only; regular window regions (XShapeCombineRectangles) and input shapes are untouched. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <X11/Xlib.h>
-#include <X11/extensions/shape.h>
-#include <X11/extensions/XShm.h>
+
+/* The few Xlib types and constants used here, declared directly (they are part of the stable X11 ABI) so the shim
+ * builds with only a C compiler: no libX11/libXext development packages, which most distros don't install. */
+typedef struct _XDisplay Display;
+typedef unsigned long XID;
+typedef XID Window, Pixmap, Drawable;
+typedef int Bool, Status;
+typedef struct XShmSegmentInfo XShmSegmentInfo;
+#define False 0
+#define None 0L
+#define ShapeSet 0
+#define ShapeBounding 0
 
 /* The fl sandbox has its own SysV IPC namespace (bwrap --unshare-ipc), so a shared-memory id Wine creates in it
  * means nothing to the X server. Normally the server can't find the id, XShmAttach fails and Wine falls back to

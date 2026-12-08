@@ -1,0 +1,66 @@
+# .deb and .rpm packages (nfpm). Built by .github/workflows/release.yml on a version tag; locally:
+#   make -C shim noshape.so && tools/build.sh && VERSION=0.1.0 nfpm pkg -f packaging/nfpm.yaml -p deb   (or -p rpm)
+# Test one: packaging/test-package.sh opensuse/tumbleweed dist   (needs Docker)
+name: fl-studio-linux
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: 1
+section: sound
+priority: optional
+maintainer: y-essine <https://github.com/y-essine>
+description: |-
+  FL Studio on Linux: sandboxed Wine launcher.
+  fl runs FL Studio (Windows) under a tested Wine build in a bubblewrap sandbox, with fixes for fonts, plugins,
+  windows and low-latency audio. FL Studio itself is not included: use the official installer from image-line.com.
+vendor: fl-studio-linux
+homepage: https://github.com/y-essine/fl-studio-linux
+license: MIT
+
+contents:
+  - src: bin/fl
+    dst: /usr/bin/fl
+    file_info: { mode: 0755 }
+  - src: bin/fl-report
+    dst: /usr/bin/fl-report
+    file_info: { mode: 0755 }
+  - src: bin/fl-reg
+    dst: /usr/bin/fl-reg
+    file_info: { mode: 0755 }
+  - src: shim/noshape.so
+    dst: /usr/lib/fl/noshape.so
+    file_info: { mode: 0755 }
+  - src: tools/wenum.exe
+    dst: /usr/lib/fl/wenum.exe
+  - src: tools/wclose.exe
+    dst: /usr/lib/fl/wclose.exe
+  - src: tools/fbclick.exe
+    dst: /usr/lib/fl/fbclick.exe
+  - src: desktop/fl64.exe.desktop
+    dst: /usr/share/applications/fl64.exe.desktop
+  - src: hyprland/fl-studio.lua
+    dst: /usr/share/fl-studio-linux/hyprland/fl-studio.lua
+  - src: tools/extract-icon.py
+    dst: /usr/share/fl-studio-linux/extract-icon.py
+    file_info: { mode: 0755 }
+  - src: README.md
+    dst: /usr/share/doc/fl-studio-linux/README.md
+  - src: docs/
+    dst: /usr/share/doc/fl-studio-linux/docs/
+  - src: LICENSE
+    dst: /usr/share/doc/fl-studio-linux/LICENSE
+
+overrides:
+  deb:
+    depends: [bash, bubblewrap, jq, util-linux, fontconfig, gawk, tar, xz-utils, curl, python3, fonts-liberation, fonts-dejavu-core]
+    recommends: [fonts-noto-cjk, pipewire-bin, pipewire-jack, gcc, make]
+  rpm:
+    # "or" dependencies: Fedora and openSUSE name these packages differently (openSUSE's fonts don't provide font())
+    depends: [bash, bubblewrap, jq, util-linux, fontconfig, gawk, tar, xz, curl, python3,
+              "(liberation-sans-fonts or liberation-fonts)", "(dejavu-sans-fonts or dejavu-fonts)"]
+    recommends: ["(google-noto-sans-cjk-fonts or noto-sans-cjk-fonts)", "(pipewire-utils or pipewire-tools)",
+                 "(pipewire-jack-audio-connection-kit or pipewire-libjack-0_3)", gcc, make]
+
+scripts:
+  postinstall: packaging/postinstall.sh

@@ -1,6 +1,7 @@
 post_install() {
   cat <<'MSG'
 ==> FL Studio, as your user (not root):
+      fl doctor                                      checks everything, with fixes
       fl setup                                       downloads the tested Wine build (~100 MB), creates the prefix
       fl install ~/Downloads/flstudio_win64_*.exe    the official installer from image-line.com
       fl                                             or "FL Studio" in your app menu; fl --online once to sign in

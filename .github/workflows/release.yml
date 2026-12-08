@@ -1,0 +1,74 @@
+# Build the shim and helper tools once, package them as .deb and .rpm, install each package on five distros
+# (fl doctor + fl setup in a fresh container), and on a version tag (v0.1.0) attach the packages to a GitHub release.
+# Built on Ubuntu 22.04 so noshape.so runs on any glibc >= 2.34.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm binutils
+          make -C shim noshape.so
+          tools/build.sh
+      - name: Version
+        run: |
+          v=$(sed -n 's/^FL_VERSION=//p' bin/fl)
+          if [[ $GITHUB_REF_TYPE == tag && ${GITHUB_REF_NAME#v} != "$v" ]]; then
+            echo "bin/fl says FL_VERSION=$v, the tag is $GITHUB_REF_NAME"; exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          curl -fsSL -o /tmp/nfpm.deb https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_amd64.deb
+          sudo dpkg -i /tmp/nfpm.deb
+          mkdir -p dist
+          nfpm pkg -f packaging/nfpm.yaml -p deb -t dist/
+          nfpm pkg -f packaging/nfpm.yaml -p rpm -t dist/
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "fedora:41", "opensuse/tumbleweed"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Install and set up on ${{ matrix.image }}
+        run: packaging/test-package.sh "${{ matrix.image }}" dist
+
+  release:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
