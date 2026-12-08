@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -Wall
 PREFIX ?= $(HOME)/.local/lib/fl
 
 noshape.so: noshape.c
-	$(CC) $(CFLAGS) -shared -fPIC -o $@ $< -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -fPIC -o $@ $< -ldl
 
 install: noshape.so
 	install -Dm755 noshape.so $(PREFIX)/noshape.so

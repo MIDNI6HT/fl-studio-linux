@@ -18,6 +18,7 @@ optdepends=('noto-fonts-cjk: sharp and flat signs in note names'
             'python-pillow: app menu icon from your own FL64.exe (extract-icon.py)')
 provides=("$_name")
 conflicts=("$_name")
+options=(!debug)
 install=$_name.install
 source=("git+$url.git")
 sha256sums=('SKIP')
