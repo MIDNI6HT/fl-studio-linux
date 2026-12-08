@@ -9,8 +9,8 @@ case $img in
     inst='apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /dist/*.deb xvfb procps' ;;
   fedora:*)
     inst='dnf install -y -q /dist/*.rpm xorg-x11-server-Xvfb procps-ng' ;;
-  opensuse/*)
-    inst='zypper -n -q --no-gpg-checks install --allow-unsigned-rpm /dist/*.rpm xorg-x11-server-Xvfb procps' ;;
+  opensuse/*)   # container images skip recommended packages; desktops install them
+    inst='zypper -n -q --no-gpg-checks install --recommends --allow-unsigned-rpm /dist/*.rpm xorg-x11-server-Xvfb procps' ;;
   *) echo "unknown image $img"; exit 2 ;;
 esac
 docker run --rm --privileged -v "$dist:/dist:ro" "$img" bash -c "
