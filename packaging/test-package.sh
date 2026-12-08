@@ -27,7 +27,7 @@ docker run --rm --privileged -v "$dist:/dist:ro" "$img" bash -c "
     timeout 900 fl setup
     echo \"== fl doctor after setup\"
     fl doctor | tee /tmp/doctor.txt || true
-    # after setup, the only failure left is that FL itself isn't installed
+    # after setup, the only failure left: FL itself is not installed yet
     grep -q \"FAIL  FL Studio isn.t installed\" /tmp/doctor.txt
     [ \"\$(grep -c \"  FAIL  \" /tmp/doctor.txt)\" = 1 ] || { echo \"unexpected failures\"; exit 1; }
     grep -q \"ok    fonts FL and FLEX load by name\" /tmp/doctor.txt
