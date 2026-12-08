@@ -63,7 +63,9 @@ MUSIC=${FL_MUSIC:-$HOME/Music/FL}
 QUANTUM=${FL_QUANTUM:-128}
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/fl
 SESSIONS=$STATE_DIR/sessions
-LIBDIR=${FL_LIBDIR:-$HOME/.local/lib/fl}   # noshape.so, wenum.exe, wclose.exe (mounted read-only in the sandbox)
+# noshape.so, wenum.exe, wclose.exe, fbclick.exe (mounted read-only in the sandbox): ../lib/fl next to this script,
+# so ~/.local/lib/fl for ./install.sh and /usr/lib/fl for a distro package
+LIBDIR=${FL_LIBDIR:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/fl" 2>/dev/null && pwd || echo "$HOME/.local/lib/fl")}
 LIVE=$STATE_DIR/live                 # mounted into the sandbox; the prefix's AeDebug writes crash.txt here
 RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 # sandbox /tmp (wineserver socket lives there) + info about the running sandbox; one per prefix, so a second
@@ -235,7 +237,7 @@ setup_asio() {
 # database (Documents/Image-Line/FL Studio/Presets/Plugin database) has had no writes for SCAN_QUIET seconds.
 scan_plugins() {
   local tool=$LIBDIR/fbclick.exe pm db
-  [[ -f $tool ]] || die "missing $tool (run ./install.sh from the repo)"
+  [[ -f $tool ]] || die "missing $tool (reinstall: ./install.sh from the repo, or the fl-studio-linux package)"
   pm=$(find "$WINEPREFIX/drive_c/Program Files/Image-Line" -maxdepth 6 -iname PluginManager.exe 2>/dev/null | sort -V | tail -1)
   [[ -n $pm ]] || die "FL's Plugin Manager not found (install FL first)"
   db="$MUSIC/Image-Line/FL Studio/Presets/Plugin database"
@@ -461,7 +463,7 @@ case "${1:-}" in
     exit ;;
   windows|close-dialogs)
     tool=$LIBDIR/$([[ $1 == windows ]] && echo wenum.exe || echo wclose.exe)
-    [[ -f $tool ]] || die "missing $tool (run ./install.sh from the repo)"
+    [[ -f $tool ]] || die "missing $tool (reinstall: ./install.sh from the repo, or the fl-studio-linux package)"
     join_argv || die "FL isn't running"
     "${JOIN[@]}" wine "$tool" 2>/dev/null | tr -d '\r'; exit ;;
   install)

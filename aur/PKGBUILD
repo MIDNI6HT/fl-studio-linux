@@ -1,0 +1,47 @@
+# Maintainer: y-essine
+pkgname=fl-studio-linux-git
+_name=fl-studio-linux
+pkgver=r0
+pkgrel=1
+pkgdesc="FL Studio on Linux: sandboxed Wine launcher with fixes for fonts, plugins, windows and low-latency audio"
+arch=(x86_64)
+url="https://github.com/y-essine/fl-studio-linux"
+license=(MIT)
+depends=(bash bubblewrap coreutils curl fontconfig gawk glibc jq python tar ttf-dejavu ttf-liberation util-linux xz)
+makedepends=(binutils clang gcc git llvm make)
+optdepends=('noto-fonts-cjk: sharp and flat signs in note names'
+            'pipewire: studio mode (buffer size while FL runs) and xrun logging'
+            'pipewire-jack: JACK for WineASIO (fl asio), no JACK server needed'
+            'gcc: build WineASIO (fl asio)'
+            'make: build WineASIO (fl asio)'
+            'python-pefile: app menu icon from your own FL64.exe (extract-icon.py)'
+            'python-pillow: app menu icon from your own FL64.exe (extract-icon.py)')
+provides=("$_name")
+conflicts=("$_name")
+install=$_name.install
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_name"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "$_name"
+  make -C shim noshape.so
+  tools/build.sh
+}
+
+package() {
+  cd "$_name"
+  install -Dm755 bin/fl bin/fl-report bin/fl-reg -t "$pkgdir/usr/bin/"
+  install -Dm755 shim/noshape.so -t "$pkgdir/usr/lib/fl/"
+  install -Dm644 tools/wenum.exe tools/wclose.exe tools/fbclick.exe -t "$pkgdir/usr/lib/fl/"
+  install -Dm644 desktop/fl64.exe.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 hyprland/fl-studio.lua -t "$pkgdir/usr/share/$_name/hyprland/"
+  install -Dm755 tools/extract-icon.py -t "$pkgdir/usr/share/$_name/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$_name/"
+  cp -r docs "$pkgdir/usr/share/doc/$_name/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

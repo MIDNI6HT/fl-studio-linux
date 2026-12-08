@@ -1,0 +1,19 @@
+post_install() {
+  cat <<'MSG'
+==> FL Studio, as your user (not root):
+      fl setup                                       downloads the tested Wine build (~100 MB), creates the prefix
+      fl install ~/Downloads/flstudio_win64_*.exe    the official installer from image-line.com
+      fl                                             or "FL Studio" in your app menu; fl --online once to sign in
+    Optional:
+      fl asio                                        WineASIO, low-latency audio through PipeWire (needs gcc, make)
+      python /usr/share/fl-studio-linux/extract-icon.py    app menu icon from your FL64.exe (python-pefile, python-pillow)
+    Hyprland: cp /usr/share/fl-studio-linux/hyprland/fl-studio.lua ~/.config/hypr/
+              and add require("fl-studio") to hyprland.lua
+    Docs: /usr/share/doc/fl-studio-linux, https://github.com/y-essine/fl-studio-linux
+MSG
+}
+
+post_upgrade() {
+  [ -f /usr/share/fl-studio-linux/hyprland/fl-studio.lua ] &&
+    echo "==> Hyprland users: the window rules may have changed; copy /usr/share/fl-studio-linux/hyprland/fl-studio.lua to ~/.config/hypr/ again"
+}
