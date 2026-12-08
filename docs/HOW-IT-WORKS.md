@@ -265,3 +265,23 @@ own sandbox, because it mounts the installer's folder, so it refuses to run whil
 - **Crash backtraces:** GUI apps have no console, so `winedbg --auto` output would be lost. The prefix's AeDebug
   debugger is set to `cmd.exe /c winedbg --auto %ld %ld >> "Z:\...\crash.txt"`, with `ShowCrashDialog=0`, so crashes
   land in the session folder.
+- **Other distros:** the sandbox gets the host's own top-level layout. `/usr` and `/etc` are bound read-only, and
+  `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64` and `/libx32` are recreated as the host has them: the same symlink
+  where the host has one, a read-only bind where it has a real directory. Arch links `/lib64` to `usr/lib`; Fedora
+  and openSUSE link it to `usr/lib64`, where their libraries live; Debian and Ubuntu have their own links; distros
+  without a merged `/usr` have real directories. Hard-coding Arch's layout made the dynamic loader vanish elsewhere.
+  `/nix` is bound when it exists.
+- **X authorization:** the sandbox's `$HOME` is an empty tmpfs, so `~/.Xauthority` isn't there. When
+  `$XAUTHORITY` (or `~/.Xauthority`) names a file, it's bound read-only at the same path; X servers that don't use
+  cookies (Hyprland's and Sway's XWayland) ignore it. `DISPLAY` can be `:0`, `:1.0` or `unix:0`; a remote X server
+  (`host:10`) can't be reached from inside (no network, only the local socket) and `fl` says so.
+- **DNS when online:** `/etc/resolv.conf` is often a link into `/run` (systemd-resolved, NetworkManager,
+  resolvconf), and `/run` is a tmpfs in the sandbox. With `--online`, the directory it resolves to is bound in.
+- **JACK for WineASIO:** WineASIO loads `libjack.so.0` at run time. PipeWire's JACK library replaces JACK's on Arch
+  and Fedora; Debian and Ubuntu keep JACK's in the library path and PipeWire's in
+  `/usr/lib/<arch>/pipewire-0.3/jack` (what `pw-jack` sets). `fl` sets `LD_LIBRARY_PATH` to that folder in the
+  sandbox when it exists.
+- **Tested in containers:** `fl setup` (the Wine download, the prefix inside the sandbox, the fonts) on Arch,
+  Debian 12, Fedora 41, openSUSE Tumbleweed and Ubuntu 24.04, with each distro's package line from the README, on
+  an Xvfb display. A container doesn't reproduce a desktop, a sound server or Ubuntu's AppArmor rules (the host's
+  kernel decides those), so FL itself is tested on real desktops only.

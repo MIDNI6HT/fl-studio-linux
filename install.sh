@@ -8,14 +8,17 @@ LIB=${LIB:-$HOME/.local/lib/fl}
 APPS=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 
 missing=()
-for c in bwrap jq nsenter pw-metadata pw-top fc-list python3 make cc; do command -v "$c" >/dev/null || missing+=("$c"); done
+for c in bwrap jq nsenter fc-list python3 make cc tar xz sha256sum awk; do command -v "$c" >/dev/null || missing+=("$c"); done
+command -v curl >/dev/null || command -v wget >/dev/null || missing+=(curl)
 if (( ${#missing[@]} )); then
   echo "missing commands: ${missing[*]}"
-  echo "  Arch: sudo pacman -S bubblewrap jq util-linux pipewire fontconfig python base-devel ttf-liberation"
-  echo "  Debian/Ubuntu: sudo apt install bubblewrap jq util-linux pipewire-bin fontconfig python3 build-essential fonts-liberation"
-  echo "  Fedora: sudo dnf install bubblewrap jq util-linux pipewire-utils fontconfig python3 gcc make liberation-sans-fonts"
+  echo "  Arch:          sudo pacman -S --needed bubblewrap jq util-linux fontconfig python base-devel curl xz ttf-liberation ttf-dejavu noto-fonts-cjk pipewire pipewire-jack"
+  echo "  Debian/Ubuntu: sudo apt install bubblewrap jq util-linux fontconfig python3 build-essential curl xz-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk pipewire-bin pipewire-jack"
+  echo "  Fedora:        sudo dnf install bubblewrap jq util-linux fontconfig python3 gcc make curl xz liberation-sans-fonts dejavu-sans-fonts google-noto-sans-cjk-fonts pipewire-utils pipewire-jack-audio-connection-kit"
+  echo "  openSUSE:      sudo zypper install bubblewrap jq gawk util-linux fontconfig python3 gcc make curl xz liberation-fonts dejavu-fonts noto-sans-cjk-fonts pipewire-tools pipewire-libjack-0_3"
   exit 1
 fi
+command -v pw-metadata >/dev/null || echo "note: no PipeWire tools (pw-metadata, pw-top): FL runs, without studio mode or xrun logging"
 
 install -Dm755 bin/fl "$BIN/fl"
 install -Dm755 bin/fl-report "$BIN/fl-report"
@@ -49,10 +52,9 @@ case ":$PATH:" in *":$BIN:"*) ;; *) echo "note: add $BIN to your PATH";; esac
 cat <<MSG
 
 Next:
-  1. Wine build: download a Kron4ek *staging-amd64-wow64* build (Wine >= 11.21 for FL 2025.x/2026) and unpack it to
-     ~/.local/share/wine-builds/  (or set FL_WINE_BUILD=/path/to/it)
-  2. fl setup
-  3. fl install ~/Downloads/flstudio_win64_*.exe      (official installer from image-line.com)
-  4. fl                                               (or launch "FL Studio" from your app menu)
+  1. fl setup                                         (downloads the tested Wine build the first time, ~100 MB)
+  2. fl install ~/Downloads/flstudio_win64_*.exe      (official installer from image-line.com)
+  3. fl                                               (or launch "FL Studio" from your app menu)
+  Optional: fl asio                                   (WineASIO: low-latency audio through PipeWire)
   Hyprland: copy hyprland/fl-studio.lua to ~/.config/hypr/ and add require("fl-studio") to hyprland.lua
 MSG

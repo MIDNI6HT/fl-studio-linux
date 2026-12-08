@@ -2,7 +2,9 @@
 # fl: run FL Studio under Wine (Kron4ek staging build, own prefix) in "studio mode", sandboxed,
 # recording every run so problems can be found and fixed later.
 #
-#   fl setup               create/repair the Wine prefix (fonts FLEX needs, crash capture, Edge updater off)
+#   fl setup               download the tested Wine build (first time), create/repair the Wine prefix (fonts FLEX
+#                          needs, crash capture, Edge updater off)
+#   fl asio                build and install WineASIO (low-latency audio through PipeWire), set to follow -q
 #   fl [FLAGS]             launch FL Studio
 #   fl mark [NOTE]         timestamp "something just went wrong" in the running session (asks via fuzzel if no NOTE)
 #   fl hang                FL frozen? dump every FL thread's backtrace into the session (then kill it if needed)
@@ -40,7 +42,17 @@
 # meta.json, summary.md.
 set -euo pipefail
 
-WINE_BUILD=${FL_WINE_BUILD:-$HOME/.local/share/wine-builds/wine-11.23-staging-amd64-wow64}
+# The Wine build fl is tested with: fl setup downloads it (checked against its SHA-256) unless FL_WINE_BUILD names one.
+WINE_VERSION=11.23
+WINE_NAME=wine-$WINE_VERSION-staging-amd64-wow64
+WINE_URL=https://github.com/Kron4ek/Wine-Builds/releases/download/$WINE_VERSION/$WINE_NAME.tar.xz
+WINE_SHA256=fc14d129e6c8944b2f0bfe92740ca114ddfd4c6c4b513703fb7eff6b050fcfc8
+WINE_BUILDS=${XDG_DATA_HOME:-$HOME/.local/share}/wine-builds
+WINE_BUILD=${FL_WINE_BUILD:-$WINE_BUILDS/$WINE_NAME}
+# WineASIO (low-latency audio through PipeWire's JACK): fl asio builds this release against the Wine build.
+ASIO_VERSION=1.3.0
+ASIO_URL=https://github.com/wineasio/wineasio/releases/download/v$ASIO_VERSION/wineasio-$ASIO_VERSION.tar.gz
+ASIO_SHA256=f8bf74c871233f65e5befecc7b4f2629f2566f84e951e363af0ad51eae516a4c
 export WINEPREFIX=${FL_PREFIX:-$HOME/.local/share/wineprefixes/fl-studio}
 # err channel on, fixme spam off, every DLL load logged (tells which plugin was loading before a crash)
 export WINEDEBUG=${FL_WINEDEBUG:-fixme-all,+loaddll}
@@ -64,13 +76,29 @@ mkdir -p "$SESSIONS" "$LIVE" "$MUSIC" "$RUNDIR/tmp"
 
 die() { echo "fl: $*" >&2; [[ -t 2 ]] || notify-send -a "FL Studio" "fl" "$*" 2>/dev/null || true; exit 1; }
 
-# KDE (KWin) and GNOME (Mutter) start XWayland with -auth: X clients must present the $XAUTHORITY cookie, or Wine
-# gets "Authorization required" and falls back to nodrv ("no driver could be loaded"). Only on those desktops is the
-# cookie passed into the sandbox; elsewhere (Hyprland, Sway: no cookie) nothing changes. Read only so sandbox is safe.
-XAUTH=
-case ":${XDG_CURRENT_DESKTOP:-}:" in
-  *:KDE:*|*:GNOME:*) [[ -n ${XAUTHORITY:-} && -f $XAUTHORITY ]] && XAUTH=$XAUTHORITY ;;
-esac
+# X servers started with -auth (KDE's and GNOME's XWayland, most display managers' Xorg: GDM, SDDM, LightDM) want
+# the $XAUTHORITY cookie, or Wine gets "Authorization required" and falls back to nodrv ("no driver could be loaded").
+# The sandbox's $HOME is empty, so the cookie file is passed in, read only, whenever there is one (Hyprland and Sway
+# have none: nothing changes there).
+XAUTH=${XAUTHORITY:-}
+[[ -z $XAUTH && -f $HOME/.Xauthority ]] && XAUTH=$HOME/.Xauthority
+[[ -n $XAUTH && -f $XAUTH ]] || XAUTH=
+
+# The top-level dirs as the host has them: Arch links /lib64 to usr/lib, Fedora/openSUSE to usr/lib64, Debian/Ubuntu
+# keep their own links; distros without a merged /usr have real dirs there. NixOS keeps everything in /nix.
+ROOTFS=()
+for d in /bin /sbin /lib /lib32 /lib64 /libx32; do
+  if [[ -L $d ]]; then ROOTFS+=(--symlink "$(readlink "$d")" "$d")
+  elif [[ -d $d ]]; then ROOTFS+=(--ro-bind "$d" "$d"); fi
+done
+[[ -d /nix ]] && ROOTFS+=(--ro-bind /nix /nix)
+
+# PipeWire's libjack: WineASIO loads libjack.so.0 at run time. Arch and Fedora replace JACK's library with PipeWire's;
+# Debian/Ubuntu keep JACK's in the library path and PipeWire's in its own folder (what pw-jack points to).
+PW_JACK=
+for d in /usr/lib/x86_64-linux-gnu/pipewire-0.3/jack /usr/lib64/pipewire-0.3/jack /usr/lib/pipewire-0.3/jack; do
+  [[ -e $d/libjack.so.0 ]] && { PW_JACK=$d; break; }
+done
 
 # sbx [--ro SRC DST]... [--info] -- CMD...   run CMD inside the sandbox
 sbx() {
@@ -87,7 +115,7 @@ sbx() {
   local args=(
     --unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try
     --hostname fl-sandbox --die-with-parent --new-session
-    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin --symlink usr/lib /lib --symlink usr/lib /lib64
+    --ro-bind /usr /usr "${ROOTFS[@]}"
     --ro-bind /etc /etc --ro-bind /sys /sys --proc /proc --dev /dev
     --dev-bind-try /dev/dri /dev/dri --dev-bind-try /dev/ntsync /dev/ntsync --dev-bind-try /dev/snd/seq /dev/snd/seq
     --bind "$RUNDIR/tmp" /tmp
@@ -104,13 +132,17 @@ sbx() {
     --setenv WINEPREFIX "$WINEPREFIX" --setenv WINEDEBUG "$WINEDEBUG" --setenv WINEDLLOVERRIDES "$WINEDLLOVERRIDES"
     --chdir "$WINEPREFIX"
   )
+  [[ -n $PW_JACK ]] && args+=(--setenv LD_LIBRARY_PATH "$PW_JACK")
   if (( ONLINE )); then
-    args+=(--ro-bind-try /run/systemd/resolve /run/systemd/resolve)   # /etc/resolv.conf points there
+    local resolv; resolv=$(readlink -f /etc/resolv.conf 2>/dev/null || true)
+    # /etc/resolv.conf often links into /run (systemd-resolved, NetworkManager, resolvconf), which is a tmpfs here
+    [[ $resolv == /run/* ]] && args+=(--ro-bind-try "$(dirname "$resolv")" "$(dirname "$resolv")")
   else
     args+=(--unshare-net)
   fi
   if [[ $DISPLAY_MODE == x11 ]]; then
-    local x="/tmp/.X11-unix/X${DISPLAY#:}"
+    local n=${DISPLAY#*:}; n=${n%%.*}   # ":0", ":1.0", "unix:0"
+    local x="/tmp/.X11-unix/X$n"
     args+=(--bind "$x" "$x" --setenv DISPLAY "$DISPLAY")
     [[ -n $XAUTH ]] && args+=(--ro-bind "$XAUTH" "$XAUTH" --setenv XAUTHORITY "$XAUTH")   # KDE/GNOME, see XAUTH
     # Wine cuts a shape mask out of transparent layered windows (splash, drag labels); XWayland draws the cut-out
@@ -143,6 +175,59 @@ sbx_join() { join_argv && "${JOIN[@]}" "$@"; }
 in_prefix() {
   if join_argv 2>/dev/null; then "${JOIN[@]}" "$@"
   else sbx -- sh -c '"$@"; rc=$?; wineserver -w; exit $rc' sh "$@"; fi
+}
+
+# download URL SHA256 FILE: fetch with curl or wget into FILE, check its SHA-256
+download() {
+  local url=$1 sum=$2 out=$3
+  echo "fl: downloading $url"
+  if command -v curl >/dev/null; then curl -fL --progress-bar -o "$out.part" "$url"
+  elif command -v wget >/dev/null; then wget -q --show-progress -O "$out.part" "$url"
+  else die "need curl or wget to download $url"; fi || { rm -f "$out.part"; die "download failed: $url"; }
+  echo "$sum  $out.part" | sha256sum -c --quiet - || { rm -f "$out.part"; die "checksum mismatch for $url"; }
+  mv "$out.part" "$out"
+}
+
+# fetch_wine: the tested Wine build into $WINE_BUILDS (only when FL_WINE_BUILD isn't set)
+fetch_wine() {
+  [[ -x $WINE_BUILD/bin/wine ]] && return
+  [[ -n ${FL_WINE_BUILD:-} ]] && die "no Wine build in FL_WINE_BUILD=$FL_WINE_BUILD"
+  command -v xz >/dev/null || die "unpacking Wine needs xz (xz-utils)"
+  mkdir -p "$WINE_BUILDS"
+  download "$WINE_URL" "$WINE_SHA256" "$WINE_BUILDS/$WINE_NAME.tar.xz"
+  tar -xJf "$WINE_BUILDS/$WINE_NAME.tar.xz" -C "$WINE_BUILDS" && rm -f "$WINE_BUILDS/$WINE_NAME.tar.xz"
+  [[ -x $WINE_BUILD/bin/wine ]] || die "the archive didn't unpack to $WINE_BUILD"
+  echo "fl: Wine $WINE_VERSION in $WINE_BUILD"
+}
+
+# fl asio: build WineASIO against the Wine build (it ships winegcc and Wine's headers), put it in the build and the
+# prefix, register it, and set it to follow PipeWire's buffer size (studio mode). WineASIO loads libjack at run time:
+# PipeWire's JACK library is used (see PW_JACK), so no JACK server is needed.
+setup_asio() {
+  command -v gcc >/dev/null && command -v make >/dev/null || die "building WineASIO needs gcc and make"
+  [[ -x $WINE_BUILD/bin/winegcc ]] || die "$WINE_BUILD has no winegcc: use a Kron4ek build (fl setup gets one)"
+  [[ -n $PW_JACK ]] || [[ -e /usr/lib/libjack.so.0 || -e /usr/lib64/libjack.so.0 ]] \
+    || echo "fl: warning: no libjack.so.0 found: install PipeWire's JACK support (pipewire-jack)" >&2
+  if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then die "close FL first (or: fl kill)"; fi
+  local work; work=$(mktemp -d)
+  download "$ASIO_URL" "$ASIO_SHA256" "$work/wineasio.tar.gz"
+  tar -xzf "$work/wineasio.tar.gz" -C "$work"
+  echo "fl: building WineASIO $ASIO_VERSION"
+  PATH="$WINE_BUILD/bin:$PATH" make -C "$work/wineasio-$ASIO_VERSION" 64 PREFIX="$WINE_BUILD" >"$work/build.log" 2>&1 \
+    || { tail -20 "$work/build.log"; die "WineASIO didn't build (log: $work/build.log)"; }
+  local b=$work/wineasio-$ASIO_VERSION/build64 lib=$WINE_BUILD/lib/wine
+  install -m644 "$b/wineasio64.dll" "$lib/x86_64-windows/wineasio64.dll"
+  install -m755 "$b/wineasio64.dll.so" "$lib/x86_64-unix/wineasio64.dll.so"
+  ln -sf wineasio64.dll "$lib/x86_64-windows/wineasio.dll"; ln -sf wineasio64.dll.so "$lib/x86_64-unix/wineasio.dll.so"
+  install -Dm644 "$b/wineasio64.dll" "$WINEPREFIX/drive_c/windows/system32/wineasio64.dll"
+  WINEDEBUG=-all sbx -- sh -c '
+    wine regsvr32 wineasio64.dll
+    for v in "Fixed buffersize:1" "Number of inputs:2" "Number of outputs:2" "Connect to hardware:1" "Autostart server:0"; do
+      wine reg add "HKCU\Software\Wine\WineASIO" /v "${v%%:*}" /t REG_DWORD /d "${v##*:}" /f
+    done
+    wineserver -w' 2>&1 | grep -v -E 'fixme|^$' | tr -d '\r'
+  rm -rf "$work"
+  echo "fl: WineASIO installed. In FL: Options > Audio settings > Device: WineASIO (buffer: fl -q FRAMES)"
 }
 
 # fl scan-plugins: FL's Plugin Manager has no command line, so run it and click its "Find installed plugins" button
@@ -221,6 +306,9 @@ pw_setting() {
 }
 
 studio_on() {
+  if (( QUANTUM > 0 )) && ! command -v pw-metadata >/dev/null; then
+    echo "fl: no PipeWire tools (pw-metadata): studio mode off, buffer size untouched"; QUANTUM=0
+  fi
   (( QUANTUM > 0 )) || { echo "fl: studio mode off (FL_QUANTUM=0), PipeWire quantum untouched"; return 0; }
   [[ -f $SAVED ]] || pw_setting clock.force-quantum >"$SAVED"   # a crashed run leaves the old value behind
   pw-metadata -n settings 0 clock.force-quantum "$QUANTUM" >/dev/null
@@ -238,6 +326,7 @@ studio_off() {
 
 # Logs every increase of a PipeWire node's ERR counter (an xrun) with a timestamp.
 xrun_sampler() {
+  command -v pw-top >/dev/null || return 0
   pw-top -b 2>/dev/null | awk -v OFS='\t' '
     /^S +ID/ { snap++; next }
     {
@@ -257,7 +346,7 @@ start_session() {
   START=$(date +%s)
   jq -n --arg fl "$(basename "$(dirname "$1")")" --arg exe "$1" --arg wine "$("$WINE_BUILD/bin/wine" --version)" \
         --arg quantum "$QUANTUM" --arg rate "$(pw_setting clock.rate)" --arg kernel "$(uname -r)" \
-        --arg pipewire "$(pipewire --version | tail -1)" --arg ntsync "$([[ -c /dev/ntsync ]] && echo yes || echo no)" \
+        --arg pipewire "$(pipewire --version 2>/dev/null | tail -1)" --arg ntsync "$([[ -c /dev/ntsync ]] && echo yes || echo no)" \
         --argjson sandbox "$SANDBOX" --argjson online "$ONLINE" --arg display "$DISPLAY_MODE" --arg started "$(date -Is)" \
         '{fl:$fl, exe:$exe, wine:$wine, quantum:($quantum|tonumber), rate:$rate, kernel:$kernel, pipewire:$pipewire,
           ntsync:$ntsync, sandbox:($sandbox==1), online:($online==1), display:$display, started:$started}' >"$SESSION/meta.json"
@@ -311,11 +400,16 @@ while :; do
   esac
 done
 [[ $DISPLAY_MODE == x11 && -z ${DISPLAY:-} ]] && die "X11 mode needs \$DISPLAY (XWayland); try --wayland"
+if [[ $DISPLAY_MODE == x11 ]]; then
+  n=${DISPLAY#*:}; n=${n%%.*}
+  [[ ${DISPLAY%%:*} == "" || ${DISPLAY%%:*} == unix ]] && [[ -S /tmp/.X11-unix/X$n ]] \
+    || die "DISPLAY=$DISPLAY isn't a local X server socket (/tmp/.X11-unix/X$n): the sandbox needs one (--no-sandbox for remote X)"
+fi
 [[ $DISPLAY_MODE == wayland && -z ${WAYLAND_DISPLAY:-} ]] && die "no \$WAYLAND_DISPLAY (drop --wayland)"
 
 case "${1:-}" in
   setup)
-    [[ -x $WINE_BUILD/bin/wine ]] || die "no Wine build in $WINE_BUILD (see README: download a Kron4ek wow64 build)"
+    fetch_wine
     command -v fc-match >/dev/null || die "setup needs fontconfig (fc-match)"
     if [[ -f $RUNDIR/info.json ]] && sbx_join true 2>/dev/null; then die "close FL first (or: fl kill)"; fi
     mkdir -p "$WINEPREFIX"
@@ -346,10 +440,22 @@ case "${1:-}" in
       dst=${spec%%|*}; IFS=';' read -ra pats <<<"${spec#*|}"
       if [[ -e $fonts/$dst ]]; then echo "  font $dst: already there"; continue; fi
       src=""
-      for pat in "${pats[@]}"; do src=$(fc-list -f '%{style[0]}|%{file}\n' "$pat" 2>/dev/null | awk -F'|' -v w="${pat##*=}" '$1 == w { print $2; exit }'); [[ -f $src ]] && break; done
-      [[ -f $src ]] || src=$(fc-match -f '%{file}' "${pats[0]}" 2>/dev/null || true)
+      # a font whose first style name is the wanted one (later names can be "Regular" for any weight); "Book" and
+      # "Regular" both name a regular weight, depending on the font's version
+      # static fonts first; a variable one ("[wght]", "-VF": openSUSE's CJK package has only those) if that's all there is
+      for vf in 0 1; do
+        for pat in "${pats[@]}"; do
+          src=$(fc-list -f '%{style[0]}|%{file}\n' "${pat%%:*}" 2>/dev/null | awk -F'|' -v w="${pat##*=}" -v vf=$vf '
+            (vf || $2 !~ /\[|-VF\./) && ($1 == w || (w == "Book" && $1 == "Regular") || (w == "Regular" && $1 == "Book")) { print $2; exit }')
+          [[ -f $src ]] && break 2
+        done
+      done
+      # Latin fonts: whatever fontconfig picks will do. msgothic.ttc is only useful from a CJK font (FL takes the
+      # sharp and flat signs from it), so no stand-in there.
+      [[ -f $src || $dst == msgothic.ttc ]] || src=$(fc-match -f '%{file}' "${pats[0]}" 2>/dev/null || true)
       if [[ -f $src ]]; then cp "$src" "$fonts/$dst"; echo "  font $dst <- $src"
-      else echo "fl: warning: no font found for $dst (install ttf-liberation, ttf-dejavu, noto-fonts-cjk)" >&2; fi
+      else echo "fl: warning: no font found for $dst; install the fonts install.sh lists (CJK: Arch noto-fonts-cjk," \
+                "Debian/Ubuntu fonts-noto-cjk, Fedora google-noto-sans-cjk-fonts, openSUSE noto-sans-cjk-fonts)" >&2; fi
     done
     echo "fl: prefix ready. Next: fl install /path/to/flstudio_win64_*.exe"
     exit ;;
@@ -395,6 +501,9 @@ case "${1:-}" in
     sbx -- sh -c 'wine "$@"; wineserver -w' sh "$@"; exit ;;
   scan-plugins)
     scan_plugins; exit ;;
+  asio)
+    [[ -f $WINEPREFIX/system.reg ]] || die "run fl setup first"
+    setup_asio; exit ;;
   reg)
     shift; WINEDEBUG=-all
     sub=${1:-help}; (( $# )) && shift
