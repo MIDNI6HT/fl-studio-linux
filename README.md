@@ -65,6 +65,9 @@ paste its output.
   installer's certificate: `WINTRUST_DefaultVerify returning 80096004`, fixed by
   [MR 11824](https://gitlab.winehq.org/wine/wine/-/merge_requests/11824)). For another build: `FL_WINE_BUILD=/path`.
 - **Hyprland**: copy `hyprland/fl-studio.lua` (packages: `/usr/share/fl-studio-linux/hyprland/`) to `~/.config/hypr/` and add `require("fl-studio")` to `hyprland.lua`.
+  To give FL a workspace of its own, set `FL_STUDIO_WORKSPACE = "2"` (any workspace name) before that line: FL and
+  all its windows (plugins, dialogs) open there, silently, wherever you are, and stay out of your way when a
+  script or agent starts FL. Without it, FL opens on the active workspace.
 
 Your projects, samples and presets live in `~/Music/FL` (FL's Documents folder). Override with `FL_MUSIC`.
 
