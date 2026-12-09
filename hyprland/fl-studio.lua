@@ -14,9 +14,13 @@
 --     which made Wine cancel drags and swallow clicks. They never take focus now.
 --   * menus opening in the middle of the screen: no centering, FL positions its own popups.
 --   * dialogs / plugin windows opening with their title bar under the bar: pushed down just below it.
+--   * FL (and its splash, dialogs, plugin windows) opening on whatever workspace you're on: set
+--       FL_STUDIO_WORKSPACE = "2"        -- in hyprland.lua, before the require
+--     and FL always opens there without switching your view; its other windows follow the main window.
 
 local FL = "^fl64\\.exe$"
 local MAIN_TITLE = "^(.+ - )?FL Studio( \\d+)?$"
+local PIN = FL_STUDIO_WORKSPACE and tostring(FL_STUDIO_WORKSPACE) or nil  -- nil: FL opens where you are
 
 local function rule(match, rules)
   rules.match = type(match) == "string" and { class = match } or match
@@ -32,6 +36,7 @@ rule({ class = FL, initial_title = MAIN_TITLE }, {
   tile = true,
   no_max_size = true,
   suppress_event = "fullscreen maximize",
+  workspace = PIN and (PIN .. " silent") or nil,
 })
 
 -- Default for any other FL window: floating, at FL's own position (no centering: menus belong at the cursor).
@@ -71,8 +76,8 @@ hl.on("window.open", function(w)
   end
   -- FL's first window is its untitled TApplication; a launcher that places an app's first window on some
   -- workspace (an exec rule, a placement script) never sees the main window, which opens later on whatever
-  -- workspace is active. Put the main window where the first one went.
-  for _, o in ipairs(hl.get_windows()) do
+  -- workspace is active. Put the main window where the first one went (unless FL_STUDIO_WORKSPACE pins it).
+  for _, o in ipairs(PIN and {} or hl.get_windows()) do
     if o.class == "fl64.exe" and o.pid == w.pid and o.address ~= w.address and (o.title or ""):match("^%s*$")
         and o.workspace and w.workspace and not tostring(o.workspace.name):match("^special")
         and o.workspace.id ~= w.workspace.id then
@@ -119,3 +124,21 @@ hl.on("window.open", function(w)
     hl.timer(function() below_bar(w) end, { timeout = ms, type = "oneshot" })
   end
 end)
+
+-- FL_STUDIO_WORKSPACE: FL's other windows (the splash before the main window, dialogs, plugin editors FL opens
+-- while you're elsewhere) go to the main window's workspace, or the pinned one before it exists. Never followed.
+if PIN then
+  hl.on("window.open", function(w)
+    if not w or w.class ~= "fl64.exe" or (w.title or ""):match("FL Studio[%d ]*$") then return end
+    local target = PIN
+    for _, o in ipairs(hl.get_windows()) do
+      if o.class == "fl64.exe" and o.pid == w.pid and (o.title or ""):match("FL Studio[%d ]*$") and o.workspace then
+        target = tostring(o.workspace.name)
+      end
+    end
+    local ws = w.workspace and tostring(w.workspace.name) or ""
+    if ws ~= target and not ws:match("^special") and not target:match("^special") then
+      hl.dispatch(hl.dsp.window.move({ workspace = target, follow = false, window = "address:" .. w.address }))
+    end
+  end)
+end
